@@ -5,6 +5,7 @@ members = [
     "crates/paneflow-ai-hook",
     "crates/paneflow-colrv1",
     "crates/paneflow-config",
+    "crates/paneflow-fork",
     "crates/paneflow-ipc-client",
     "crates/paneflow-ghostty-smoke",
     "crates/paneflow-home",
@@ -68,6 +69,7 @@ widestring = "1"
 # Internal crates
 paneflow-agent-config = { path = "crates/paneflow-agent-config", default-features = false }
 paneflow-config = { path = "crates/paneflow-config" }
+paneflow-fork = { path = "crates/paneflow-fork" }
 paneflow-home = { path = "crates/paneflow-home" }
 paneflow-host = { path = "crates/paneflow-host" }
 paneflow-ipc-client = { path = "crates/paneflow-ipc-client" }

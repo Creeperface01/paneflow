@@ -8,6 +8,7 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 
 | File | Function | Why |
 |------|----------|-----|
+| `Cargo.toml` | `[workspace] members` and `[workspace.dependencies]` | Register the fork crate |
 
 ## Rebase onto a new release
 
