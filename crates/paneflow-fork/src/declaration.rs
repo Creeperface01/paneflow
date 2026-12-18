@@ -46,11 +46,11 @@ impl DotOverride {
     pub fn follow(
         &mut self,
         dir: Option<&Path>,
-        runtime_slug: Option<&str>,
+        foreground_slug: Option<&str>,
         running: bool,
         session_id: Option<&str>,
     ) -> bool {
-        let claude = running && runtime_slug == Some(CLAUDE_RUNTIME_SLUG);
+        let claude = running && foreground_slug == Some(CLAUDE_RUNTIME_SLUG);
         let session_id = session_id.or(self.hook_session.as_deref());
         let dot = match (dir, session_id) {
             (Some(dir), Some(session_id)) if claude => read_dot(dir, session_id),
@@ -138,10 +138,10 @@ mod tests {
         assert_eq!(dot_override.dot(), None, "an exited session");
         running_claude(&mut dot_override);
         dot_override.follow(Some(dots.path()), Some("codex"), true, Some("S1"));
-        assert_eq!(dot_override.dot(), None, "another agent");
+        assert_eq!(dot_override.dot(), None, "another agent in the foreground");
         running_claude(&mut dot_override);
         dot_override.follow(Some(dots.path()), None, true, Some("S1"));
-        assert_eq!(dot_override.dot(), None, "no agent");
+        assert_eq!(dot_override.dot(), None, "Claude left the foreground");
         running_claude(&mut dot_override);
         dot_override.follow(None, Some(CLAUDE_RUNTIME_SLUG), true, Some("S1"));
         assert_eq!(dot_override.dot(), None, "no state folder");

@@ -608,7 +608,14 @@ mod tests {
         let session = paneflow_config::schema::SessionId::new();
         {
             let mut state = worker.lock_state();
-            state.apply_core_session(&running_row(&session, "claude"));
+            let mut claude_row = running_row(&session, "claude");
+            claude_row["observed_runtime"] = json!({
+                "id": "com.anthropic.claude-code",
+                "pid": 10,
+                "process_group": 10,
+                "process_name": "claude",
+            });
+            state.apply_core_session(&claude_row);
             state
                 .apply_core_event(&json!({
                     "session": session.to_string(),

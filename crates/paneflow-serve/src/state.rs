@@ -701,7 +701,10 @@ impl WorkerState {
         let entry = self.sessions.get_mut(session)?;
         entry.fork.follow(
             self.fork_dir.as_deref(),
-            entry.runtime().map(|runtime| runtime.slug),
+            entry
+                .foreground_runtime
+                .and_then(paneflow_agent_config::runtime_catalog::runtime_by_id)
+                .map(|runtime| runtime.slug),
             entry.lifecycle.is_running(),
             entry
                 .activity
@@ -2214,11 +2217,20 @@ mod tests {
         let session = SessionId::new();
         let mut last_hook = hook("SessionStart", SessionGeneration::FIRST);
         last_hook.provider_session_id = Some("S1".to_string());
-        write_manifest(home.path(), &manifest(session.clone(), Some(last_hook))).unwrap();
+        let mut record = manifest(session.clone(), Some(last_hook));
+        record.runtime = Some(paneflow_host::manifest::HostedSessionRuntime {
+            current_observation: Some(observation(CLAUDE, 10, 5)),
+            launch_binding: None,
+        });
+        write_manifest(home.path(), &record).unwrap();
         write_dot(dots.path(), "S1", "waiting");
 
         let mut restarted = dotted(home.path(), dots.path());
         restarted.rebuild_from_home(home.path());
+        assert_eq!(
+            restarted.get(&session).unwrap().foreground_runtime,
+            Some(CLAUDE)
+        );
 
         let projections = restarted.sweep();
         assert!(notifications(&projections).is_empty(), "{projections:?}");
@@ -2249,5 +2261,40 @@ mod tests {
 
         assert_eq!(fork_dot(&state, &session), "working");
         assert_eq!(state.get(&session).unwrap().status(), "busy");
+    }
+
+    #[test]
+    fn a_claude_that_exited_to_its_shell_drops_the_dot() {
+        let dots = tempfile::tempdir().unwrap();
+        write_dot(dots.path(), "S1", "waiting");
+        let session = SessionId::new();
+        let run = |fork_dir: Option<&Path>| {
+            let mut state = WorkerState::new(PathBuf::from("home"));
+            if let Some(dir) = fork_dir {
+                state.set_fork_dir(dir.to_path_buf());
+            }
+            state.apply_core_snapshot(&[agent_row(&session)]);
+            let mut while_claude_ran: Vec<Projection> = state
+                .apply_core_event(&claude_started(&session, "S1"))
+                .into_iter()
+                .collect();
+            while_claude_ran.extend(state.sweep());
+            let status_while_claude_ran = state.get(&session).unwrap().status();
+            let mut after_exit = state.apply_core_session(&core_row(&session));
+            after_exit.extend(state.sweep());
+            (state, status_while_claude_ran, while_claude_ran, after_exit)
+        };
+
+        let (upstream, ..) = run(None);
+        let (state, status_while_claude_ran, while_claude_ran, after_exit) = run(Some(dots.path()));
+
+        assert_eq!(status_while_claude_ran, "attention");
+        assert_eq!(notifications(&while_claude_ran), [KIND_NEEDS_INPUT]);
+        let entry = state.get(&session).unwrap();
+        assert!(entry.lifecycle.is_running(), "the shell still runs");
+        assert_eq!(entry.foreground_runtime, None, "Claude left the foreground");
+        assert_eq!(entry.to_value()["fork_dot"], Value::Null);
+        assert!(notifications(&after_exit).is_empty(), "{after_exit:?}");
+        assert_eq!(entry.status(), upstream.get(&session).unwrap().status());
     }
 }
