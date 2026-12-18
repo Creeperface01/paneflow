@@ -42,6 +42,47 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `src-app/src/app/sidebar/space_switcher.rs` | `render_attention_mark` | `fork: None` on its summary; the hidden-space button keeps PaneFlow's glyphs |
 | `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `tab_row.rs`, `agents_section.rs` | `mod tests`: `fork: None` on the existing summary and row literals | The new field |
 | `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `agents_section.rs` | `mod tests`: `a_summary_of_only_seen_green_is_an_idle_mark`, `an_open_pr_wins_over_an_idle_mark_but_not_over_a_working_one`, `an_idle_mark_goes_to_the_idle_group`, `the_agents_section_draws_a_dot_for_a_claude_row` | Fork tests |
+| `src-app/src/update/checker.rs` | `check_github_release`, `mod tests`: `a_fork_build_never_reports_an_update` | Returns `UpToDate` first when `paneflow_fork::UPDATES_DISABLED`, so the fork never fetches or installs an upstream release |
+
+## Dev build
+
+The fork build is identified by its base tag and commit, not by its version string: the binaries report the workspace version `0.20.0`, and `scripts/bundle-macos.sh` refuses a `--version` that differs from it.
+
+This Mac has only the Command Line Tools, so the build-time Metal compiler is missing and the build uses runtime shaders:
+
+```bash
+cargo build --release --target aarch64-apple-darwin -p paneflow-app -p paneflow-host --features gpui_platform/runtime_shaders
+scripts/bundle-macos.sh --version 0.20.0 --arch aarch64
+codesign --force --deep -s - dist/PaneFlow.app
+codesign --verify --deep --strict dist/PaneFlow.app
+```
+
+On a Mac with Xcode installed (`sudo xcode-select -s /Applications/Xcode.app`) drop the feature flag:
+
+```bash
+cargo build --release --target aarch64-apple-darwin -p paneflow-app -p paneflow-host
+```
+
+The bundle is `dist/PaneFlow.app`; `dist/` is ignored by git.
+
+Manual check on a separate home, which leaves `~/.paneflow` and the installed app alone:
+
+```bash
+open -n --env PANEFLOW_HOME=$HOME/.paneflow-fork-dev dist/PaneFlow.app
+```
+
+## Switch-over
+
+Ask Jan first, then do it together.
+
+1. In the official app, quit with "Stop everything and quit".
+2. `mv /Applications/PaneFlow.app ~/Applications/PaneFlow-official.app` keeps the official app for rollback.
+3. `cp -R dist/PaneFlow.app /Applications/PaneFlow.app`
+4. Write `{"agent_panel": {"notify_when_agent_waiting": "PrimaryScreen"}}` to `~/.paneflow/paneflow.json`, merging if the file exists by then.
+5. Open it and resume the sessions with `claude --resume`.
+6. Note the date, base tag and commit below.
+
+Installed on: 
 
 ## Rebase onto a new release
 

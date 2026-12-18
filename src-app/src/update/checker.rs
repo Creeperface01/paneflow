@@ -382,6 +382,9 @@ fn transient_update_error(e: &ureq::Error) -> bool {
 pub(crate) fn check_github_release(
     telemetry: &crate::telemetry::client::TelemetryClient,
 ) -> UpdateStatus {
+    if paneflow_fork::UPDATES_DISABLED {
+        return UpdateStatus::UpToDate;
+    }
     #[cfg(debug_assertions)]
     if let Ok(forced_version) = std::env::var("PANEFLOW_DEV_FORCE_UPDATE") {
         let version = forced_version.trim().trim_start_matches('v').to_string();
@@ -1179,5 +1182,12 @@ mod tests {
         emit_update_check_started(&disabled, "0.2.11");
         emit_update_available(&disabled, "0.2.11", "0.2.12", UpdateAssetFormat::TarGz);
         emit_update_dismissed_via(&disabled, "0.2.11", "0.2.12");
+    }
+
+    #[test]
+    fn a_fork_build_never_reports_an_update() {
+        unsafe { std::env::set_var("PANEFLOW_DEV_FORCE_UPDATE", "99.0.0") };
+        let status = check_github_release(&TelemetryClient::disabled());
+        assert!(matches!(status, UpdateStatus::UpToDate));
     }
 }
