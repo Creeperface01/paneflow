@@ -33,7 +33,7 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `src-app/src/app/sidebar/agents.rs` | `mod tests`: `a_read_session_with_a_dot_ranks_idle` | Fork test |
 | `src-app/src/app/sidebar/mod.rs` | module list, `mod fork_dot` | Declares the fork's sidebar module |
 | `src-app/src/app/sidebar/meta.rs` | `SidebarAgentSummary`, field `fork` | Carries the winning dot (`ForkMark`) to the row's lane and status group |
-| `src-app/src/app/sidebar/meta.rs` | `sidebar_agent_summary` | Collects each session's dot and rank and lets `fork_dot::summary` answer when a Claude dot wins the row; an idle dot (⚪, or 🟢 once seen) still gets a summary, with state `Finished` as a placeholder that is never drawn. When another agent wins, PaneFlow's own summary is returned |
+| `src-app/src/app/sidebar/meta.rs` | `sidebar_agent_summary` | Collects each session's dot, rank and runtime and lets `fork_dot::summary` decide any row that holds a dot: everything ranks in one urgency order, the more urgent PaneFlow rank winning a tie of levels before the dot does. A winning dot is drawn even when idle (⚪, or 🟢 once seen), with state `Finished` as a placeholder that is never drawn; a winning other agent gets PaneFlow's badge for its own rank and count. A row without a dot keeps PaneFlow's own summary |
 | `src-app/src/app/sidebar/lane.rs` | `infer_lane` | An open pull request wins over an idle dot; any other dot wins over it, as PaneFlow's status does |
 | `src-app/src/app/sidebar/lane.rs` | `render_lane` | Draws the dot in place of PaneFlow's spinner or badge whenever the summary carries one, on tab rows and workspace rows |
 | `src-app/src/app/sidebar/status_groups.rs` | `tab_group_status` | An idle dot puts the tab in the Idle group |

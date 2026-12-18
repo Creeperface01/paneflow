@@ -84,7 +84,7 @@ where
             *slot = true;
         }
         let rank = AgentRank::of(session, unread_at.is_some());
-        fork_ranks.push((session.fork_dot, rank));
+        fork_ranks.push((session.fork_dot, rank, session.tool));
         if rank == AgentRank::Working {
             mixed_working_tools |= working_tool.is_some_and(|tool| tool != session.tool);
             working_tool = Some(session.tool);
@@ -97,8 +97,8 @@ where
         counts[at] += claimed.iter().filter(|&&claimed| !claimed).count();
     }
     let unclaimed = claimed.iter().filter(|&&claimed| !claimed).count();
-    if let Some(summary) = super::fork_dot::summary(&fork_ranks, unclaimed) {
-        return Some(summary);
+    if let Some(decided) = super::fork_dot::summary(&fork_ranks, unclaimed) {
+        return decided;
     }
 
     let (rank, count) = SUMMARY_RANKS

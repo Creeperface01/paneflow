@@ -9,6 +9,7 @@ use paneflow_fork::Dot;
 use super::agents::AgentRank;
 use super::lane::Lane;
 use super::{SIDEBAR_LANE_GLYPH_SIZE, SidebarAgentState, SidebarAgentSummary, lane_state};
+use crate::agent_launcher::TerminalAgent;
 use crate::app::pull_request::PullRequest;
 use crate::ui_primitives::TooltipDelayExt;
 
@@ -40,10 +41,10 @@ impl Pick {
         }
     }
 
-    fn urgency(self) -> (Option<Dot>, bool, Reverse<AgentRank>) {
+    fn urgency(self) -> (Option<Dot>, Reverse<AgentRank>, bool) {
         match self {
-            Self::Dot { dot, rank } => (Some(dot), true, Reverse(rank)),
-            Self::Other(rank) => (other_agent_level(rank), false, Reverse(rank)),
+            Self::Dot { dot, rank } => (Some(dot), Reverse(rank), true),
+            Self::Other(rank) => (other_agent_level(rank), Reverse(rank), false),
         }
     }
 }
@@ -75,27 +76,70 @@ pub(super) struct ForkMark {
 }
 
 pub(super) fn summary(
-    sessions: &[(Option<Dot>, AgentRank)],
+    sessions: &[(Option<Dot>, AgentRank, TerminalAgent)],
     unclaimed_results: usize,
-) -> Option<SidebarAgentSummary> {
-    let unclaimed = std::iter::repeat_n((None, AgentRank::Done), unclaimed_results);
-    let ranked: Vec<_> = sessions.iter().copied().chain(unclaimed).collect();
-    let Some(Pick::Dot { dot, rank }) = pick(&ranked) else {
+) -> Option<Option<SidebarAgentSummary>> {
+    if sessions.iter().all(|(dot, _, _)| dot.is_none()) {
         return None;
-    };
+    }
+    let unclaimed = std::iter::repeat_n((None, AgentRank::Done), unclaimed_results);
+    let ranked: Vec<_> = sessions
+        .iter()
+        .map(|&(dot, rank, _)| (dot, rank))
+        .chain(unclaimed)
+        .collect();
+    Some(match pick(&ranked) {
+        Some(Pick::Dot { dot, rank }) => Some(dot_summary(&ranked, dot, rank)),
+        Some(Pick::Other(rank)) => other_agent_summary(&ranked, sessions, rank),
+        None => None,
+    })
+}
+
+fn dot_summary(
+    ranked: &[(Option<Dot>, AgentRank)],
+    dot: Dot,
+    rank: AgentRank,
+) -> SidebarAgentSummary {
     let shown = lane_state(rank);
-    Some(SidebarAgentSummary {
+    SidebarAgentSummary {
         state: shown.unwrap_or(SidebarAgentState::Finished),
-        count: sessions
-            .iter()
-            .filter(|(held, _)| *held == Some(dot))
-            .count(),
+        count: ranked.iter().filter(|(held, _)| *held == Some(dot)).count(),
         tint: None,
         fork: Some(ForkMark {
             dot,
             idle: shown.is_none(),
         }),
+    }
+}
+
+fn other_agent_summary(
+    ranked: &[(Option<Dot>, AgentRank)],
+    sessions: &[(Option<Dot>, AgentRank, TerminalAgent)],
+    rank: AgentRank,
+) -> Option<SidebarAgentSummary> {
+    Some(SidebarAgentSummary {
+        state: lane_state(rank)?,
+        count: ranked
+            .iter()
+            .filter(|&&(dot, held)| dot.is_none() && held == rank)
+            .count(),
+        tint: (rank == AgentRank::Working)
+            .then(|| working_tint(sessions))
+            .flatten(),
+        fork: None,
     })
+}
+
+fn working_tint(sessions: &[(Option<Dot>, AgentRank, TerminalAgent)]) -> Option<u32> {
+    let mut tools = sessions
+        .iter()
+        .filter(|(_, rank, _)| *rank == AgentRank::Working)
+        .map(|&(_, _, tool)| tool);
+    let first = tools.next()?;
+    tools
+        .all(|tool| tool == first)
+        .then_some(first)
+        .and_then(TerminalAgent::accent)
 }
 
 pub(super) fn is_idle_mark(summary: Option<SidebarAgentSummary>) -> bool {
@@ -213,7 +257,9 @@ pub(super) fn render_dot(
 
 #[cfg(test)]
 mod tests {
+    use super::super::sidebar_agent_summary;
     use super::*;
+    use crate::ai_types::{AgentSession, AgentState};
 
     fn dark() -> crate::theme::UiColors {
         crate::theme::UiColors {
@@ -325,12 +371,13 @@ mod tests {
 
     #[test]
     fn a_dot_summary_counts_the_sessions_of_its_dot_and_marks_only_an_idle_winner() {
-        let unread_green = (Some(Dot::Done), AgentRank::Done);
-        let seen_green = (Some(Dot::Done), AgentRank::Idle);
-        let white = (Some(Dot::New), AgentRank::Idle);
+        let claude = TerminalAgent::ClaudeCode;
+        let unread_green = (Some(Dot::Done), AgentRank::Done, claude);
+        let seen_green = (Some(Dot::Done), AgentRank::Idle, claude);
+        let white = (Some(Dot::New), AgentRank::Idle, claude);
         assert_eq!(
             summary(&[seen_green, white, unread_green], 0),
-            Some(SidebarAgentSummary {
+            Some(Some(SidebarAgentSummary {
                 state: SidebarAgentState::Finished,
                 count: 2,
                 tint: None,
@@ -338,18 +385,21 @@ mod tests {
                     dot: Dot::Done,
                     idle: false
                 }),
-            }),
+            })),
             "the unread green wins its tie and keeps PaneFlow's Done state"
         );
         assert_eq!(
-            summary(&[seen_green, white], 0).and_then(|summary| summary.fork),
+            summary(&[seen_green, white], 0)
+                .flatten()
+                .and_then(|summary| summary.fork),
             Some(ForkMark {
                 dot: Dot::Done,
                 idle: true
             })
         );
         assert_eq!(
-            summary(&[(Some(Dot::Background), AgentRank::Working)], 0)
+            summary(&[(Some(Dot::Background), AgentRank::Working, claude)], 0)
+                .flatten()
                 .map(|summary| (summary.state, summary.fork)),
             Some((
                 SidebarAgentState::Thinking,
@@ -361,10 +411,158 @@ mod tests {
         );
         assert_eq!(
             summary(&[white], 1),
-            None,
+            Some(Some(SidebarAgentSummary {
+                state: SidebarAgentState::Finished,
+                count: 1,
+                tint: None,
+                fork: None,
+            })),
             "an unread result without a live session is another agent's Done"
         );
-        assert_eq!(summary(&[(None, AgentRank::Blocked), white], 0), None);
+        assert_eq!(
+            summary(&[(None, AgentRank::Blocked, claude), white], 0),
+            Some(Some(SidebarAgentSummary {
+                state: SidebarAgentState::NeedsInput,
+                count: 1,
+                tint: None,
+                fork: None,
+            }))
+        );
+        assert_eq!(
+            summary(&[(None, AgentRank::Blocked, claude)], 1),
+            None,
+            "a row without a dot is left to PaneFlow"
+        );
+    }
+
+    fn codex() -> TerminalAgent {
+        TerminalAgent::from_binary("codex").expect("codex runtime")
+    }
+
+    fn amp() -> TerminalAgent {
+        TerminalAgent::from_binary("amp").expect("amp runtime")
+    }
+
+    fn agent(
+        tool: TerminalAgent,
+        state: AgentState,
+        surface_id: u64,
+        dot: Option<Dot>,
+    ) -> AgentSession {
+        let mut session = AgentSession::new(tool, state);
+        session.surface_id = Some(surface_id);
+        session.program_status_capable = true;
+        session.fork_dot = dot;
+        session
+    }
+
+    fn badge(state: SidebarAgentState, count: usize, tint: Option<u32>) -> SidebarAgentSummary {
+        SidebarAgentSummary {
+            state,
+            count,
+            tint,
+            fork: None,
+        }
+    }
+
+    #[test]
+    fn another_agent_at_work_outranks_a_claude_unread_green() {
+        let unread_green = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Finished,
+            2,
+            Some(Dot::Done),
+        );
+        for tool in [codex(), amp()] {
+            let working = agent(tool, AgentState::Thinking, 1, None);
+            assert_eq!(
+                sidebar_agent_summary([&working, &unread_green], [Some(2)]),
+                Some(badge(SidebarAgentState::Thinking, 1, tool.accent())),
+                "{}",
+                tool.display_name()
+            );
+        }
+        assert!(amp().accent().is_some());
+    }
+
+    #[test]
+    fn a_row_without_a_dot_keeps_paneflows_own_summary() {
+        let codex_working = agent(codex(), AgentState::Thinking, 1, None);
+        let codex_finished = agent(codex(), AgentState::Finished, 2, None);
+        let codex_waiting = agent(codex(), AgentState::WaitingForInput, 3, None);
+        let amp_working = agent(amp(), AgentState::Thinking, 4, None);
+        let other_amp_working = agent(amp(), AgentState::Thinking, 5, None);
+        assert_eq!(
+            sidebar_agent_summary([&codex_working, &codex_finished], [Some(2)]),
+            Some(badge(SidebarAgentState::Finished, 1, None)),
+            "PaneFlow's own order puts an unread Done before Working"
+        );
+        assert_eq!(
+            sidebar_agent_summary([&codex_working, &amp_working], []),
+            Some(badge(SidebarAgentState::Thinking, 2, None))
+        );
+        assert_eq!(
+            sidebar_agent_summary([&amp_working, &other_amp_working], []),
+            Some(badge(SidebarAgentState::Thinking, 2, amp().accent()))
+        );
+        assert_eq!(
+            sidebar_agent_summary([&amp_working, &codex_waiting], [None]),
+            Some(badge(SidebarAgentState::NeedsInput, 1, None))
+        );
+        assert_eq!(sidebar_agent_summary([&codex_finished], []), None);
+        assert_eq!(
+            sidebar_agent_summary(std::iter::empty(), [None, None]),
+            Some(badge(SidebarAgentState::Finished, 2, None))
+        );
+    }
+
+    #[test]
+    fn an_unseen_result_beats_a_seen_green() {
+        let seen_green = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Finished,
+            1,
+            Some(Dot::Done),
+        );
+        assert_eq!(
+            sidebar_agent_summary([&seen_green], [None]),
+            Some(badge(SidebarAgentState::Finished, 1, None)),
+            "an unread result without a live session"
+        );
+        let codex_unread = agent(codex(), AgentState::Finished, 2, None);
+        assert_eq!(
+            sidebar_agent_summary([&seen_green, &codex_unread], [Some(2)]),
+            Some(badge(SidebarAgentState::Finished, 1, None)),
+            "another agent's unread Done"
+        );
+    }
+
+    #[test]
+    fn a_claude_unread_green_beats_another_agents_done() {
+        let unread_green = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Finished,
+            1,
+            Some(Dot::Done),
+        );
+        let codex_unread = agent(codex(), AgentState::Finished, 2, None);
+        for sessions in [
+            [&unread_green, &codex_unread],
+            [&codex_unread, &unread_green],
+        ] {
+            assert_eq!(
+                sidebar_agent_summary(sessions, [Some(1), Some(2)]),
+                Some(SidebarAgentSummary {
+                    state: SidebarAgentState::Finished,
+                    count: 1,
+                    tint: None,
+                    fork: Some(ForkMark {
+                        dot: Dot::Done,
+                        idle: false
+                    }),
+                })
+            );
+        }
     }
 
     #[test]
