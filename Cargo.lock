@@ -4756,6 +4756,8 @@ dependencies = [
 name = "paneflow-fork"
 version = "0.20.0"
 dependencies = [
+ "notify",
+ "paneflow-host",
  "serde",
  "tempfile",
 ]
