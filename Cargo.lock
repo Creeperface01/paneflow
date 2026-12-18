@@ -4662,6 +4662,7 @@ dependencies = [
  "open",
  "paneflow-agent-config",
  "paneflow-config",
+ "paneflow-fork",
  "paneflow-home",
  "paneflow-host",
  "paneflow-ipc-client",

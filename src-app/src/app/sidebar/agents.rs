@@ -22,7 +22,11 @@ impl AgentRank {
             AgentState::Errored => Self::Errored,
             AgentState::Finished if unread => Self::Done,
             AgentState::Thinking => Self::Working,
-            AgentState::Finished if session.program_status_capable => Self::Idle,
+            AgentState::Finished
+                if session.program_status_capable || session.fork_dot.is_some() =>
+            {
+                Self::Idle
+            }
             AgentState::Finished => Self::NoStatus,
         }
     }
@@ -180,6 +184,15 @@ mod tests {
             .iter()
             .map(|candidate| candidate.surface_id)
             .collect()
+    }
+
+    #[test]
+    fn a_read_session_with_a_dot_ranks_idle() {
+        let mut s = session(AgentState::Finished, false);
+        assert_eq!(AgentRank::of(&s, false), AgentRank::NoStatus);
+        s.fork_dot = Some(paneflow_fork::Dot::Done);
+        assert_eq!(AgentRank::of(&s, false), AgentRank::Idle);
+        assert_eq!(AgentRank::of(&s, true), AgentRank::Done);
     }
 
     #[test]

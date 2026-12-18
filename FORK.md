@@ -23,6 +23,14 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `crates/paneflow-serve/src/worker.rs` | `open_with_build_id` | Sets the state folder before the rebuild, and sweeps when a state file changes |
 | `crates/paneflow-serve/src/state.rs`, `crates/paneflow-serve/src/worker.rs` | `mod tests`: the tests after `a_program_that_declares_nothing_and_sends_no_hook_counts_nothing`, and `a_dot_file_write_is_broadcast` with its `projection_broadcasts` helper | The fork's worker tests |
 | `crates/paneflow-serve/src/server.rs` | `mod tests` (new) | Tests that event frames carry `fork_dot` |
+| `src-app/Cargo.toml` | `[dependencies]` | The desktop uses the fork crate |
+| `src-app/src/app/host_agents.rs` | `HostAgentRow`, field `fork_dot` | Carries the worker's dot on the row |
+| `src-app/src/app/host_agents.rs` | `row_from_snapshot`, `row_from_event` | Read `fork_dot` from snapshot entries and event frames; some dot changes arrive only in snapshots |
+| `src-app/src/app/host_agents.rs` | `projected_session` | Copies the row's dot into the session |
+| `src-app/src/app/host_agents.rs` | `mod tests`: `row_from_snapshot_reads_fork_dot`, `row_from_event_reads_fork_dot` | Fork tests |
+| `src-app/src/ai_types.rs` | `AgentSession`, field `fork_dot`, `AgentSession::new` | The session holds the dot |
+| `src-app/src/app/sidebar/agents.rs` | `AgentRank::of` | A read, finished session with a dot ranks `Idle`, not `NoStatus` |
+| `src-app/src/app/sidebar/agents.rs` | `mod tests`: `a_read_session_with_a_dot_ranks_idle` | Fork test |
 
 ## Rebase onto a new release
 

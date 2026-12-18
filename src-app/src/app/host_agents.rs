@@ -67,6 +67,7 @@ pub(crate) struct HostAgentRow {
     pub(crate) provider_session_id: Option<String>,
     pub(crate) declared_status: Option<paneflow_host::program_status::DeclaredStatus>,
     pub(crate) program_status_capable: bool,
+    pub(crate) fork_dot: Option<paneflow_fork::Dot>,
 }
 
 #[derive(Default)]
@@ -199,6 +200,7 @@ fn row_from_event(session: &SessionId, frame: &Value) -> Option<HostAgentRow> {
         "unread": frame.get("unread").cloned().unwrap_or(Value::Null),
         "declared_status": frame.get("declared_status").cloned().unwrap_or(Value::Null),
         "program_status_capable": frame.get("program_status_capable").cloned().unwrap_or(Value::Null),
+        "fork_dot": frame.get("fork_dot").cloned().unwrap_or(Value::Null),
     }))
 }
 
@@ -288,6 +290,10 @@ pub(crate) fn row_from_snapshot(entry: &Value) -> Option<HostAgentRow> {
             .get("program_status_capable")
             .and_then(Value::as_bool)
             .unwrap_or_default(),
+        fork_dot: entry
+            .get("fork_dot")
+            .and_then(Value::as_str)
+            .and_then(paneflow_fork::Dot::parse),
     })
 }
 
@@ -363,6 +369,7 @@ fn projected_session(
     session.last_event_at_ms = row.last_event_at_ms;
     session.state_seq = row.state_seq;
     session.program_status_capable = row.program_status_capable;
+    session.fork_dot = row.fork_dot;
     session.surface_id = Some(surface_id);
     session.waiting_since =
         (state == AgentState::WaitingForInput).then(|| waiting_since_instant(row.waiting_since_ms));
@@ -1271,6 +1278,37 @@ mod tests {
         let agent = projected_session(&row, 9, None).expect("agent session");
         assert!(agent.program_status_capable);
         assert_eq!(agent.state, AgentState::Thinking);
+    }
+
+    #[test]
+    fn row_from_snapshot_reads_fork_dot() {
+        let row = |extra: Value| {
+            let mut entry = json!({"session": SessionId::new().to_string(), "live": true});
+            if let Some(dot) = extra.get("fork_dot") {
+                entry["fork_dot"] = dot.clone();
+            }
+            row_from_snapshot(&entry).expect("row")
+        };
+        assert_eq!(
+            row(json!({"fork_dot": "background"})).fork_dot,
+            Some(paneflow_fork::Dot::Background)
+        );
+        assert_eq!(row(json!({})).fork_dot, None);
+        assert_eq!(row(json!({"fork_dot": "busy"})).fork_dot, None);
+        assert_eq!(row(json!({"fork_dot": null})).fork_dot, None);
+    }
+
+    #[test]
+    fn row_from_event_reads_fork_dot() {
+        let session = SessionId::new();
+        let read = |frame: Value| row_from_event(&session, &frame).expect("row").fork_dot;
+        assert_eq!(
+            read(json!({"fork_dot": "background"})),
+            Some(paneflow_fork::Dot::Background)
+        );
+        assert_eq!(read(json!({})), None);
+        assert_eq!(read(json!({"fork_dot": "busy"})), None);
+        assert_eq!(read(json!({"fork_dot": null})), None);
     }
 
     #[test]
