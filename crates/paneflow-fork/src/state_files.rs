@@ -55,13 +55,28 @@ pub fn read_dot(dir: &Path, session_id: &str) -> Option<Dot> {
     if !fs::symlink_metadata(&main_path).ok()?.file_type().is_file() {
         return None;
     }
+    read_main_file(&main_path)
+}
+
+fn read_main_file(path: &Path) -> Option<Dot> {
     let mut contents = String::new();
-    fs::File::open(&main_path)
-        .ok()?
+    open_regular_file(path)?
         .take(MAIN_FILE_BYTE_LIMIT)
         .read_to_string(&mut contents)
         .ok()?;
     Dot::parse(contents.lines().next()?)
+}
+
+fn open_regular_file(path: &Path) -> Option<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 #[cfg(test)]
@@ -165,6 +180,61 @@ mod tests {
         write(dir.path(), "target", b"working");
         std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("S1.main")).unwrap();
         assert_eq!(read_dot(dir.path(), "S1"), None);
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+
+    #[cfg(unix)]
+    fn without_blocking(read: impl FnOnce() -> Option<Dot> + Send + 'static) -> Option<Dot> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the read returns instead of blocking on a FIFO without a writer")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_main_that_is_a_fifo_gives_none_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        make_fifo(&dir.path().join("S1.main"));
+        let folder = dir.path().to_path_buf();
+        assert_eq!(without_blocking(move || read_dot(&folder, "S1")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_swapped_in_after_the_file_type_check_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("S1.main");
+        make_fifo(&main);
+        assert_eq!(without_blocking(move || read_main_file(&main)), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_swapped_in_after_the_file_type_check_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "target", b"working");
+        let main = dir.path().join("S1.main");
+        std::os::unix::fs::symlink(dir.path().join("target"), &main).unwrap();
+        assert_eq!(read_main_file(&main), None);
+    }
+
+    #[test]
+    fn a_regular_main_file_still_reads_after_the_file_type_check() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "S1.main", b"background\n");
+        assert_eq!(
+            read_main_file(&dir.path().join("S1.main")),
+            Some(Dot::Background)
+        );
     }
 
     #[test]

@@ -4757,6 +4757,7 @@ dependencies = [
 name = "paneflow-fork"
 version = "0.20.0"
 dependencies = [
+ "libc",
  "log",
  "notify",
  "paneflow-host",
