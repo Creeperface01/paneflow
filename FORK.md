@@ -11,12 +11,14 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `Cargo.toml` | `[workspace] members` and `[workspace.dependencies]` | Register the fork crate |
 | `crates/paneflow-serve/Cargo.toml` | `[dependencies]` | The worker uses the fork crate |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry`, field `fork` | Holds the session's dot and the Claude session id of its last hook |
-| `crates/paneflow-serve/src/state.rs` | `SessionEntry::from_manifest` | Remembers the manifest's `last_hook.provider_session_id`, so the dot survives a worker restart |
-| `crates/paneflow-serve/src/state.rs` | `merge_core_row` | Carries the held `fork` and takes a newer Claude session id from the core row's `last_hook` |
+| `crates/paneflow-serve/src/state.rs` | `SessionEntry::from_manifest` | Remembers the Claude session id of the manifest's `last_hook`, so the dot survives a worker restart; a `last_hook` that ended its session names none |
+| `crates/paneflow-serve/src/state.rs` | `merge_core_row` | Carries the held `fork` within one generation only, so a restarted session starts without the old dot, and takes the Claude session id of the core row's `last_hook`; a `last_hook` that ended its session forgets the id, so a new Claude in the same shell waits for its own first hook |
+| `crates/paneflow-serve/src/state.rs` | `SessionEntry::follow_fork_dot` (new) | Re-reads the dot while the session runs and its foreground runtime is Claude, for `derive` and `rebuild_from_home` |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::agent_declaration` | The dot's declaration wins over the agent's own, so `Status`, notifications, unread, `paneflow ps` and `paneflow wait` follow the dot |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::to_value` | Puts `fork_dot` on the wire for the desktop and `paneflow ps --json` |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState`, field `fork_dir`, `WorkerState::new`, `WorkerState::set_fork_dir` | The worker knows the state folder |
-| `crates/paneflow-serve/src/state.rs` | `WorkerState::derive` | Re-reads the dot before each verdict, while the session runs and its foreground runtime is Claude, so a Claude that exited to its shell drops the dot |
+| `crates/paneflow-serve/src/state.rs` | `WorkerState::rebuild_from_home` | Reads each rebuilt session's dot and adopts its verdict before the first derive, so a restart records, notifies and counts nothing |
+| `crates/paneflow-serve/src/state.rs` | `WorkerState::derive` | Re-reads the dot before each verdict, so a Claude that exited to its shell drops the dot |
 | `crates/paneflow-serve/src/server.rs` | `Worker::publish` | Puts `fork_dot` on each event frame |
 | `crates/paneflow-serve/src/worker.rs` | `open_with_build_id` | Sets the state folder before the rebuild, and sweeps when a state file changes |
 | `crates/paneflow-serve/src/state.rs`, `crates/paneflow-serve/src/worker.rs` | `mod tests`: the tests after `a_program_that_declares_nothing_and_sends_no_hook_counts_nothing`, and `a_dot_file_write_is_broadcast` with its `projection_broadcasts` helper | The fork's worker tests |

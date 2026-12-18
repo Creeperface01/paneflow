@@ -152,7 +152,11 @@ impl SessionEntry {
             state_seq: 0,
             unread: false,
             updated_at_ms: manifest.updated_at_ms,
-            fork: paneflow_fork::DotOverride::default().with_hook_session(
+            fork: paneflow_fork::DotOverride::default().with_last_hook(
+                manifest
+                    .last_hook
+                    .as_ref()
+                    .map(|hook| hook.hook_event_name.as_str()),
                 manifest
                     .last_hook
                     .as_ref()
@@ -176,6 +180,19 @@ impl SessionEntry {
     fn agent_declaration(&self) -> Option<&DeclaredStatus> {
         self.runtime()
             .and(self.fork.declaration().or(self.declared_status.as_ref()))
+    }
+
+    fn follow_fork_dot(&mut self, dir: Option<&Path>) -> bool {
+        self.fork.follow(
+            dir,
+            self.foreground_runtime
+                .and_then(paneflow_agent_config::runtime_catalog::runtime_by_id)
+                .map(|runtime| runtime.slug),
+            self.lifecycle.is_running(),
+            self.activity
+                .as_ref()
+                .and_then(|activity| activity.provider_session_id.as_deref()),
+        )
     }
 
     fn declared_verdict(&self) -> (Status, ActivitySource) {
@@ -511,7 +528,10 @@ impl WorkerState {
                 accepted_events.extend(hook.activity_event.clone());
                 accepted_events.extend(hook.event.clone());
             }
-            let entry = SessionEntry::from_manifest(manifest);
+            let mut entry = SessionEntry::from_manifest(manifest);
+            if entry.follow_fork_dot(self.fork_dir.as_deref()) {
+                entry.adopt_declared_verdict();
+            }
             rebuilt.insert(entry.session.clone(), entry);
         }
         self.sessions = rebuilt;
@@ -699,18 +719,7 @@ impl WorkerState {
 
     fn derive(&mut self, session: &SessionId, now_ms: u64) -> Option<Projection> {
         let entry = self.sessions.get_mut(session)?;
-        entry.fork.follow(
-            self.fork_dir.as_deref(),
-            entry
-                .foreground_runtime
-                .and_then(paneflow_agent_config::runtime_catalog::runtime_by_id)
-                .map(|runtime| runtime.slug),
-            entry.lifecycle.is_running(),
-            entry
-                .activity
-                .as_ref()
-                .and_then(|activity| activity.provider_session_id.as_deref()),
-        );
+        entry.follow_fork_dot(self.fork_dir.as_deref());
         let crashed_run_released = entry.release_crashed_run();
         let (status, source) = entry.declared_verdict();
         let declared = entry.agent_declaration();
@@ -922,9 +931,13 @@ fn merge_core_row(session: SessionId, raw: &Value, held: Option<SessionEntry>) -
         updated_at_ms: now_ms(),
         fork: held
             .as_ref()
+            .filter(|entry| entry.generation == generation)
             .map(|entry| entry.fork.clone())
             .unwrap_or_default()
-            .with_hook_session(raw["last_hook"]["provider_session_id"].as_str()),
+            .with_last_hook(
+                raw["last_hook"]["hook_event_name"].as_str(),
+                raw["last_hook"]["provider_session_id"].as_str(),
+            ),
     };
     match held.filter(|_| same_generation) {
         Some(held) => {
@@ -2211,18 +2224,29 @@ mod tests {
         assert!(notifications(&projections).is_empty());
     }
 
-    #[test]
-    fn a_rebuilt_worker_does_not_renotify_a_waiting_dot() {
-        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let session = SessionId::new();
-        let mut last_hook = hook("SessionStart", SessionGeneration::FIRST);
-        last_hook.provider_session_id = Some("S1".to_string());
-        let mut record = manifest(session.clone(), Some(last_hook));
+    fn claude_hook(hook_event_name: &str, claude_session: &str) -> HookRecord {
+        let mut last_hook = hook(hook_event_name, SessionGeneration::FIRST);
+        last_hook.provider_session_id = Some(claude_session.to_string());
+        last_hook
+    }
+
+    fn claude_manifest(session: &SessionId, claude_session: &str) -> SessionManifest {
+        let mut record = manifest(
+            session.clone(),
+            Some(claude_hook("SessionStart", claude_session)),
+        );
         record.runtime = Some(paneflow_host::manifest::HostedSessionRuntime {
             current_observation: Some(observation(CLAUDE, 10, 5)),
             launch_binding: None,
         });
-        write_manifest(home.path(), &record).unwrap();
+        record
+    }
+
+    #[test]
+    fn a_rebuilt_worker_does_not_renotify_a_waiting_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        write_manifest(home.path(), &claude_manifest(&session, "S1")).unwrap();
         write_dot(dots.path(), "S1", "waiting");
 
         let mut restarted = dotted(home.path(), dots.path());
@@ -2249,10 +2273,8 @@ mod tests {
     fn a_core_row_names_the_claude_session_of_its_last_hook() {
         let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let session = SessionId::new();
-        let mut last_hook = hook("SessionStart", SessionGeneration::FIRST);
-        last_hook.provider_session_id = Some("S1".to_string());
         let mut row = agent_row(&session);
-        row["last_hook"] = serde_json::to_value(&last_hook).unwrap();
+        row["last_hook"] = serde_json::to_value(claude_hook("SessionStart", "S1")).unwrap();
         let mut state = dotted(home.path(), dots.path());
         state.apply_core_snapshot(&[row]);
         write_dot(dots.path(), "S1", "working");
@@ -2296,5 +2318,112 @@ mod tests {
         assert_eq!(entry.to_value()["fork_dot"], Value::Null);
         assert!(notifications(&after_exit).is_empty(), "{after_exit:?}");
         assert_eq!(entry.status(), upstream.get(&session).unwrap().status());
+    }
+
+    #[test]
+    fn a_rebuilt_worker_records_nothing_for_a_held_dot() {
+        for dot in ["done", "error", "waiting", "working"] {
+            let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let session = SessionId::new();
+            write_manifest(home.path(), &claude_manifest(&session, "S1")).unwrap();
+            write_dot(dots.path(), "S1", dot);
+
+            let mut restarted = dotted(home.path(), dots.path());
+            restarted.rebuild_from_home(home.path());
+
+            let entry = restarted.get(&session).unwrap();
+            assert_eq!(entry.to_value()["fork_dot"], dot);
+            assert_eq!(entry.state_seq, 0, "{dot}: a restart is not a transition");
+            assert!(
+                restarted.activity_log().to_values(16).is_empty(),
+                "{dot}: a restart records no outcome"
+            );
+            assert!(
+                restarted.drain_turn_signals().is_empty(),
+                "{dot}: a restart moves no turn"
+            );
+            let projections = restarted.sweep();
+            assert!(notifications(&projections).is_empty(), "{dot}");
+            assert_eq!(restarted.get(&session).unwrap().state_seq, 0, "{dot}");
+            assert!(restarted.activity_log().to_values(16).is_empty(), "{dot}");
+        }
+    }
+
+    #[test]
+    fn a_restarted_generation_starts_without_the_old_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted(home.path(), dots.path());
+        let mut row = agent_row(&session);
+        row["last_hook"] = serde_json::to_value(claude_hook("SessionStart", "S1")).unwrap();
+        state.apply_core_snapshot(&[row]);
+        write_dot(dots.path(), "S1", "waiting");
+        state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "attention");
+
+        let next = SessionGeneration::FIRST.next();
+        let mut starting = core_row(&session);
+        starting["generation"] = json!(next);
+        let mut projections = state.apply_core_snapshot(&[starting]);
+        projections.extend(state.sweep());
+        let mut claude_again = agent_row(&session);
+        claude_again["generation"] = json!(next);
+        projections.extend(state.apply_core_snapshot(&[claude_again]));
+        projections.extend(state.sweep());
+
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.generation, next);
+        assert_eq!(entry.foreground_runtime, Some(CLAUDE));
+        assert_eq!(entry.to_value()["fork_dot"], Value::Null);
+        assert_eq!(entry.status(), "idle");
+        assert!(notifications(&projections).is_empty(), "{projections:?}");
+    }
+
+    #[test]
+    fn a_new_claude_in_the_same_shell_waits_for_its_own_hook() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted(home.path(), dots.path());
+        let mut row = agent_row(&session);
+        row["last_hook"] = serde_json::to_value(claude_hook("SessionStart", "S1")).unwrap();
+        state.apply_core_snapshot(&[row]);
+        state
+            .apply_core_event(&claude_started(&session, "S1"))
+            .expect("the hook projects");
+        write_dot(dots.path(), "S1", "waiting");
+        state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "attention");
+
+        let ended = serde_json::to_value(claude_hook("SessionEnd", "S1")).unwrap();
+        let mut projections: Vec<Projection> = state
+            .apply_core_event(&frame(
+                &session,
+                "ai.session_end",
+                "SessionEnd",
+                json!({"session_id": "S1"}),
+            ))
+            .into_iter()
+            .collect();
+        let mut shell = core_row(&session);
+        shell["last_hook"] = ended.clone();
+        projections.extend(state.apply_core_session(&shell));
+        projections.extend(state.sweep());
+        let mut claude_again = agent_row(&session);
+        claude_again["last_hook"] = ended;
+        projections.extend(state.apply_core_session(&claude_again));
+        projections.extend(state.sweep());
+
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.foreground_runtime, Some(CLAUDE));
+        assert_eq!(entry.to_value()["fork_dot"], Value::Null);
+        assert!(notifications(&projections).is_empty(), "{projections:?}");
+
+        write_dot(dots.path(), "S2", "working");
+        state
+            .apply_core_event(&claude_started(&session, "S2"))
+            .expect("the new Claude's first hook projects");
+        state.sweep();
+        assert_eq!(fork_dot(&state, &session), "working");
+        assert_eq!(state.get(&session).unwrap().status(), "busy");
     }
 }

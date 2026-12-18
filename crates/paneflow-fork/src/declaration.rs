@@ -4,6 +4,8 @@ use crate::dot::{CLAUDE_RUNTIME_SLUG, Dot};
 use crate::state_files::read_dot;
 use paneflow_host::program_status::DeclaredStatus;
 
+const SESSION_ENDING_HOOKS: [&str; 4] = ["SessionEnd", "Exit", "ai.session_end", "ai.exit"];
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DotOverride {
     dot: Option<Dot>,
@@ -36,8 +38,14 @@ impl DotOverride {
         self.declaration.as_ref()
     }
 
-    pub fn with_hook_session(mut self, hook_session: Option<&str>) -> Self {
-        if let Some(session_id) = hook_session.filter(|session_id| !session_id.is_empty()) {
+    pub fn with_last_hook(
+        mut self,
+        hook_event_name: Option<&str>,
+        provider_session_id: Option<&str>,
+    ) -> Self {
+        if hook_event_name.is_some_and(|name| SESSION_ENDING_HOOKS.contains(&name)) {
+            self.hook_session = None;
+        } else if let Some(session_id) = provider_session_id.filter(|id| !id.is_empty()) {
             self.hook_session = Some(session_id.to_string());
         }
         self
@@ -151,12 +159,18 @@ mod tests {
         assert!(dot_override.declaration().is_none());
     }
 
+    fn follow_without_a_live_id(dots: &Path, dot_override: DotOverride) -> Option<Dot> {
+        let mut dot_override = dot_override;
+        dot_override.follow(Some(dots), Some(CLAUDE_RUNTIME_SLUG), true, None);
+        dot_override.dot()
+    }
+
     #[test]
     fn follow_falls_back_to_the_hook_session_and_prefers_the_live_one() {
         let dots = tempfile::tempdir().unwrap();
         write_main(dots.path(), "S1", "waiting");
         write_main(dots.path(), "S2", "done");
-        let mut dot_override = DotOverride::default().with_hook_session(Some("S1"));
+        let mut dot_override = DotOverride::default().with_last_hook(Some("Stop"), Some("S1"));
         dot_override.follow(Some(dots.path()), Some(CLAUDE_RUNTIME_SLUG), true, None);
         assert_eq!(dot_override.dot(), Some(Dot::Waiting));
         dot_override.follow(
@@ -173,21 +187,47 @@ mod tests {
         let dots = tempfile::tempdir().unwrap();
         write_main(dots.path(), "S1", "working");
         write_main(dots.path(), "S2", "error");
-        let follow = |dot_override: DotOverride| {
-            let mut dot_override = dot_override;
-            dot_override.follow(Some(dots.path()), Some(CLAUDE_RUNTIME_SLUG), true, None);
-            dot_override.dot()
-        };
-        let held = DotOverride::default().with_hook_session(Some("S1"));
+        let held = DotOverride::default().with_last_hook(Some("Stop"), Some("S1"));
+        for kept in [
+            held.clone().with_last_hook(None, None),
+            held.clone().with_last_hook(Some("Notification"), None),
+            held.clone().with_last_hook(Some("Notification"), Some("")),
+        ] {
+            assert_eq!(
+                follow_without_a_live_id(dots.path(), kept),
+                Some(Dot::Working)
+            );
+        }
         assert_eq!(
-            follow(held.clone().with_hook_session(None)),
-            Some(Dot::Working)
+            follow_without_a_live_id(
+                dots.path(),
+                held.with_last_hook(Some("SessionStart"), Some("S2"))
+            ),
+            Some(Dot::Error)
         );
         assert_eq!(
-            follow(held.clone().with_hook_session(Some(""))),
-            Some(Dot::Working)
+            follow_without_a_live_id(
+                dots.path(),
+                DotOverride::default().with_last_hook(None, None)
+            ),
+            None
         );
-        assert_eq!(follow(held.with_hook_session(Some("S2"))), Some(Dot::Error));
-        assert_eq!(follow(DotOverride::default().with_hook_session(None)), None);
+    }
+
+    #[test]
+    fn a_hook_that_ends_the_session_forgets_its_id() {
+        let dots = tempfile::tempdir().unwrap();
+        write_main(dots.path(), "S1", "waiting");
+        let held = DotOverride::default().with_last_hook(Some("Stop"), Some("S1"));
+        for ending in ["SessionEnd", "Exit", "ai.session_end", "ai.exit"] {
+            let ended = held.clone().with_last_hook(Some(ending), Some("S1"));
+            assert_eq!(
+                follow_without_a_live_id(dots.path(), ended),
+                None,
+                "{ending}"
+            );
+        }
+        let restarted = DotOverride::default().with_last_hook(Some("SessionEnd"), Some("S1"));
+        assert_eq!(follow_without_a_live_id(dots.path(), restarted), None);
     }
 }

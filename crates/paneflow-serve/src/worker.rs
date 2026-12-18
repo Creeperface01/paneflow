@@ -634,19 +634,22 @@ mod tests {
         std::fs::write(&written, "waiting\n").expect("the dot is written");
         std::fs::rename(&written, dots.path().join("S1.main")).expect("the dot is renamed");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while projection_broadcasts(&worker) == before && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+        let mut projected = None;
+        while projected.is_none() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match follower.frames.recv_timeout(remaining) {
+                Ok(frame) if frame["type"] == "event" && frame["session"] == json!(session) => {
+                    projected = Some(frame);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
 
-        assert!(
-            projection_broadcasts(&worker) > before,
-            "with the pump stopped, only the state-folder watcher can sweep the written dot"
+        let frame = projected.expect(
+            "with the pump stopped, only the state-folder watcher can sweep the written dot",
         );
-        let frame = follower
-            .frames
-            .try_iter()
-            .find(|frame| frame["type"] == "event" && frame["session"] == json!(session))
-            .expect("the session's projection reaches a follower");
+        assert!(projection_broadcasts(&worker) > before);
         assert_eq!(frame["fork_dot"], "waiting");
         assert_eq!(frame["status"], "attention");
         assert_eq!(
