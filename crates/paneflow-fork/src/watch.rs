@@ -1,4 +1,4 @@
-use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::io;
 use std::path::Path;
 use std::sync::Mutex;
@@ -12,8 +12,12 @@ static WATCHERS: Mutex<Vec<RecommendedWatcher>> = Mutex::new(Vec::new());
 pub fn watch_state_dir(dir: &Path, on_change: impl Fn() + Send + 'static) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let (sender, receiver) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |event| {
-        let _ = sender.send(event);
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| {
+        if let Ok(event) = result
+            && !matches!(event.kind, EventKind::Access(_))
+        {
+            let _ = sender.send(event);
+        }
     })
     .map_err(io::Error::other)?;
     watcher
@@ -77,5 +81,25 @@ mod tests {
         std::thread::sleep(Duration::from_millis(500));
         let fired = count.load(Ordering::SeqCst);
         assert!((1..=3).contains(&fired), "fired {fired} times");
+    }
+
+    #[test]
+    fn reading_the_folder_does_not_fire_the_watcher() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let dir = tempdir.path().to_path_buf();
+        std::fs::write(dir.join("S1.main"), "done").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        watch_state_dir(&dir, move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+        for _ in 0..30 {
+            let _ = std::fs::read_dir(&dir).unwrap().count();
+            let _ = std::fs::read_to_string(dir.join("S1.main")).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
     }
 }
