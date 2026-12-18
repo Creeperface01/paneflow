@@ -67,10 +67,34 @@ cargo build --release --target aarch64-apple-darwin -p paneflow-app -p paneflow-
 
 The bundle is `dist/PaneFlow.app`; `dist/` is ignored by git.
 
-Manual check on a separate home, which leaves `~/.paneflow` and the installed app alone:
+Manual check on a separate home, which leaves `~/.paneflow` and the installed app alone.
+
+Before you start:
+
+- A fresh home sends no notifications, because `agent_panel.notify_when_agent_waiting` defaults to `Never`. Switch them on in the dev home, merging into its `paneflow.json` if it exists:
+
+  ```bash
+  mkdir -p "$HOME/.paneflow-fork-dev"
+  config="$HOME/.paneflow-fork-dev/paneflow.json"
+  if [ -s "$config" ]; then
+    jq '.agent_panel.notify_when_agent_waiting = "PrimaryScreen"' "$config" > "$config.new" && mv "$config.new" "$config"
+  else
+    printf '%s\n' '{"agent_panel":{"notify_when_agent_waiting":"PrimaryScreen"}}' > "$config"
+  fi
+  ```
+
+- Claude's global hooks stay as they are. At launch the dev app's worker finds the official app's `_paneflow_managed` hooks in `~/.claude/settings.json` and tries to adopt them for the dev home. It refuses before it writes anything, because they belong to `~/.paneflow` and `~/.paneflow/bin/paneflow-ai-hook` exists (`refuse_foreign_owner` in `crates/paneflow-mcp-install/src/integrations.rs`). The worker logs a `claude-code integration refresh failed: … belongs to the Paneflow home …` warning, which is expected. The dots still work: `~/.paneflow/bin/paneflow-ai-hook.sh` reports to the host named by the pane's `PANEFLOW_HOST_ENDPOINT`, which in a dev pane is the dev app's host. Do not run `paneflow integrations install <runtime> --force` from the dev app: `--force` is the one way to point the hooks at `~/.paneflow-fork-dev/bin`.
+
+Then open the bundle:
 
 ```bash
 open -n --env PANEFLOW_HOME=$HOME/.paneflow-fork-dev dist/PaneFlow.app
+```
+
+Afterwards, `grep -c paneflow-fork-dev ~/.claude/settings.json ~/.claude.json` should print `0` for both files. If it does not, restore the hooks before you delete `~/.paneflow-fork-dev`. Run this from a terminal outside the dev app:
+
+```bash
+env -u PANEFLOW_HOME /Applications/PaneFlow.app/Contents/MacOS/paneflow integrations install claude-code --force
 ```
 
 ## Switch-over
@@ -90,14 +114,34 @@ Installed on:
 
 Base tag: v0.20.0
 
+`<base tag>` below is the tag on the "Base tag" line above.
+
 1. `git fetch upstream --tags`
-2. `git rebase --onto <new-tag> <base tag> fork`, where `<base tag>` is the tag on the "Base tag" line above.
-3. Fix any broken hook point.
-4. Run the gate:
-   - `cargo fmt --check`
-   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
-   - `cargo nextest run --workspace --locked --profile ci`
-5. Update the base tag line above to `<new-tag>`.
+2. Dry-run first. This lists the files that will conflict without touching the work tree:
+
+   ```bash
+   git merge-tree --write-tree --name-only --merge-base=<base tag> <new-tag> fork
+   ```
+
+   It prints the merged tree id, then one conflicted file per line, and exits 1 when anything conflicts. The rebase replays one commit at a time, so it can still stop in a file the dry run did not list. `--merge-base` needs git 2.40 or later. On git 2.38 or 2.39, drop it: when `<new-tag>` descends from `<base tag>`, git finds the same merge base itself.
+3. `git rebase --onto <new-tag> <base tag> fork`
+4. Fix any broken hook point, using the table above. Upstream `main` deleted `src-app/src/app/sidebar/status_groups.rs` in 968ac47a (EP-005, the activity view in `src-app/src/app/activity.rs` and `src-app/src/app/layout_pins/activity.rs` replaces the status grouping). At the first base that contains it, the `tab_group_status` hook point and its test go with the file: decide with Jan where an idle dot belongs in the activity view, then update their rows in the table.
+5. If `git diff <base tag> <new-tag> -- native/libghostty/manifest.toml` shows the pin moved, run `scripts/fetch-libghostty.sh` again.
+6. Once the base has `scripts/check-source-hygiene.sh`, run `bash scripts/check-source-hygiene.sh` and keep its allowlist up to date. It refuses documentation outside its prose files and comments in code and configuration. Add `FORK.md` and `docs/fork/` to its allowlist (on upstream `main` today, the `prose_files` set and the `prose_prefixes` tuple), and add that change to the table as a hook point.
+7. Run the gate. On this Mac, without Xcode:
+
+   ```bash
+   cargo fmt --check
+   cargo clippy --workspace --exclude paneflow-app --all-targets --locked -- -D warnings
+   cargo clippy -p paneflow-app --all-targets --locked --features gpui_platform/runtime_shaders -- -D warnings
+   ZTS_STATE_DIR="$(mktemp -d)" cargo nextest run --workspace --exclude paneflow-app --locked --profile ci
+   ZTS_STATE_DIR="$(mktemp -d)" cargo nextest run -p paneflow-app --locked --profile ci --features gpui_platform/runtime_shaders
+   bash scripts/check-test-wallclock.sh
+   ```
+
+   With Xcode installed, the plain workspace forms work: `cargo clippy --workspace --all-targets --locked -- -D warnings` and `ZTS_STATE_DIR="$(mktemp -d)" cargo nextest run --workspace --locked --profile ci`. The empty `ZTS_STATE_DIR` keeps upstream's worker tests off the real state folder, where a live Claude's writes add sweeps that `one_sweep_counts_one_sweep_and_one_snapshot_broadcast_in_worker_status` counts.
+8. Update the base tag line above to `<new-tag>` and the "Known upstream failures" below, then commit the change.
+9. Push the rewritten branch with `git push --force-with-lease origin fork`. The push goes over SSH, because the HTTPS token lacks the `workflow` scope. Set that up once with `git remote set-url --push origin git@github.com:Creeperface01/paneflow.git`.
 
 ## Known upstream failures
 
