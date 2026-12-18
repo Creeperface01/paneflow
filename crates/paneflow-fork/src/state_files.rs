@@ -1,10 +1,12 @@
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::dot::Dot;
 
 const STATE_FOLDER: &str = "zed-thread-status";
+const MAIN_FILE_BYTE_LIMIT: u64 = 64;
 
 pub fn state_dir() -> PathBuf {
     state_dir_from(
@@ -49,7 +51,16 @@ pub fn read_dot(dir: &Path, session_id: &str) -> Option<Dot> {
     if has_subagent_marker {
         return Some(Dot::Waiting);
     }
-    let contents = fs::read_to_string(dir.join(format!("{key}.main"))).ok()?;
+    let main_path = dir.join(format!("{key}.main"));
+    if !fs::symlink_metadata(&main_path).ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    fs::File::open(&main_path)
+        .ok()?
+        .take(MAIN_FILE_BYTE_LIMIT)
+        .read_to_string(&mut contents)
+        .ok()?;
     Dot::parse(contents.lines().next()?)
 }
 
@@ -138,5 +149,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a_b.main", b"error");
         assert_eq!(read_dot(dir.path(), "a/b"), Some(Dot::Error));
+    }
+
+    #[test]
+    fn a_main_that_is_not_a_regular_file_gives_none() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("S1.main")).unwrap();
+        assert_eq!(read_dot(dir.path(), "S1"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_main_that_is_a_symlink_gives_none() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "target", b"working");
+        std::os::unix::fs::symlink(dir.path().join("target"), dir.path().join("S1.main")).unwrap();
+        assert_eq!(read_dot(dir.path(), "S1"), None);
+    }
+
+    #[test]
+    fn a_long_main_file_is_read_only_up_to_its_first_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"done\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 1 << 20));
+        write(dir.path(), "S1.main", &bytes);
+        assert_eq!(read_dot(dir.path(), "S1"), Some(Dot::Done));
     }
 }
