@@ -1,8 +1,8 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::io;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const DEBOUNCE: Duration = Duration::from_millis(100);
@@ -37,6 +37,29 @@ pub fn watch_state_dir(dir: &Path, on_change: impl Fn() + Send + 'static) -> io:
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .push(watcher);
     Ok(())
+}
+
+pub fn follow_state_dir<T: Send + Sync + 'static>(
+    dir: &Path,
+    target: &Arc<T>,
+    on_change: fn(&Arc<T>),
+) -> bool {
+    let target = Arc::downgrade(target);
+    let watched = watch_state_dir(dir, move || {
+        if let Some(target) = target.upgrade() {
+            on_change(&target);
+        }
+    });
+    match watched {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!(
+                "paneflow-fork: cannot watch the dot folder {}: {error}",
+                dir.display()
+            );
+            false
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -101,5 +124,54 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_followed_target_hears_a_change() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let target = Arc::new(sender);
+        assert!(follow_state_dir(tempdir.path(), &target, |sender| {
+            let _ = sender.send(());
+        }));
+        std::fs::write(tempdir.path().join("S1.main"), "waiting").unwrap();
+        assert!(receiver.recv_timeout(Duration::from_secs(10)).is_ok());
+    }
+
+    #[test]
+    fn a_dropped_target_is_neither_kept_alive_nor_called() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let tempdir = tempfile::tempdir().unwrap();
+        let dropped = Arc::new(());
+        assert!(follow_state_dir(tempdir.path(), &dropped, |_| {
+            CALLS.fetch_add(1, Ordering::SeqCst);
+        }));
+        let held = Arc::downgrade(&dropped);
+        drop(dropped);
+        assert!(
+            held.upgrade().is_none(),
+            "the watcher holds no strong reference"
+        );
+        let (sender, receiver) = mpsc::channel();
+        let live = Arc::new(sender);
+        assert!(follow_state_dir(tempdir.path(), &live, |sender| {
+            let _ = sender.send(());
+        }));
+        std::fs::write(tempdir.path().join("S1.main"), "done").unwrap();
+        assert!(receiver.recv_timeout(Duration::from_secs(10)).is_ok());
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn an_unwatchable_folder_is_reported_and_not_fatal() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let file = tempdir.path().join("not-a-folder");
+        std::fs::write(&file, "").unwrap();
+        assert!(!follow_state_dir(
+            &file.join("zed-thread-status"),
+            &Arc::new(()),
+            |_| {}
+        ));
     }
 }

@@ -116,6 +116,7 @@ pub struct SessionEntry {
     pub state_seq: u64,
     pub unread: bool,
     pub updated_at_ms: u64,
+    pub fork: paneflow_fork::DotOverride,
 }
 
 impl SessionEntry {
@@ -151,6 +152,12 @@ impl SessionEntry {
             state_seq: 0,
             unread: false,
             updated_at_ms: manifest.updated_at_ms,
+            fork: paneflow_fork::DotOverride::default().with_hook_session(
+                manifest
+                    .last_hook
+                    .as_ref()
+                    .and_then(|hook| hook.provider_session_id.as_deref()),
+            ),
         };
         entry.adopt_declared_verdict();
         entry.refresh_health();
@@ -167,7 +174,8 @@ impl SessionEntry {
     }
 
     fn agent_declaration(&self) -> Option<&DeclaredStatus> {
-        self.runtime().and(self.declared_status.as_ref())
+        self.runtime()
+            .and(self.fork.declaration().or(self.declared_status.as_ref()))
     }
 
     fn declared_verdict(&self) -> (Status, ActivitySource) {
@@ -324,6 +332,7 @@ impl SessionEntry {
             "core_protocol": self.core_protocol,
             "core_build_id": self.core_build_id,
             "updated_at_ms": self.updated_at_ms,
+            "fork_dot": self.fork.dot().map(paneflow_fork::Dot::wire),
         });
         if let Some(recommendation) = restart_recommendation(self.core_protocol)
             && let Some(map) = value.as_object_mut()
@@ -379,6 +388,7 @@ pub struct WorkerState {
     sessions: BTreeMap<SessionId, SessionEntry>,
     log: ActivityLog,
     turn_signals: Vec<TurnSignal>,
+    fork_dir: Option<PathBuf>,
 }
 
 impl WorkerState {
@@ -388,7 +398,12 @@ impl WorkerState {
             sessions: BTreeMap::new(),
             log: ActivityLog::default(),
             turn_signals: Vec::new(),
+            fork_dir: None,
         }
+    }
+
+    pub fn set_fork_dir(&mut self, dir: PathBuf) {
+        self.fork_dir = Some(dir);
     }
 
     pub fn drain_turn_signals(&mut self) -> Vec<TurnSignal> {
@@ -684,6 +699,15 @@ impl WorkerState {
 
     fn derive(&mut self, session: &SessionId, now_ms: u64) -> Option<Projection> {
         let entry = self.sessions.get_mut(session)?;
+        entry.fork.follow(
+            self.fork_dir.as_deref(),
+            entry.runtime().map(|runtime| runtime.slug),
+            entry.lifecycle.is_running(),
+            entry
+                .activity
+                .as_ref()
+                .and_then(|activity| activity.provider_session_id.as_deref()),
+        );
         let crashed_run_released = entry.release_crashed_run();
         let (status, source) = entry.declared_verdict();
         let declared = entry.agent_declaration();
@@ -893,6 +917,11 @@ fn merge_core_row(session: SessionId, raw: &Value, held: Option<SessionEntry>) -
         state_seq: held.as_ref().map_or(0, |entry| entry.state_seq),
         unread: false,
         updated_at_ms: now_ms(),
+        fork: held
+            .as_ref()
+            .map(|entry| entry.fork.clone())
+            .unwrap_or_default()
+            .with_hook_session(raw["last_hook"]["provider_session_id"].as_str()),
     };
     match held.filter(|_| same_generation) {
         Some(held) => {
@@ -1962,5 +1991,263 @@ mod tests {
         state.apply_core_session(&with_declared(core_row(&session), "working", ""));
         state.apply_core_session(&with_declared(core_row(&session), "done", ""));
         assert!(state.drain_turn_signals().is_empty());
+    }
+
+    const CODEX: &str = "com.openai.codex";
+
+    fn write_dot(dots: &Path, claude_session: &str, dot: &str) {
+        std::fs::write(
+            dots.join(format!("{claude_session}.main")),
+            format!("{dot}\n"),
+        )
+        .unwrap();
+    }
+
+    fn claude_started(session: &SessionId, claude_session: &str) -> Value {
+        frame(
+            session,
+            "ai.session_start",
+            "SessionStart",
+            json!({"session_id": claude_session}),
+        )
+    }
+
+    fn dotted(home: &Path, dots: &Path) -> WorkerState {
+        let mut state = WorkerState::new(home);
+        state.set_fork_dir(dots.to_path_buf());
+        state
+    }
+
+    fn dotted_claude(home: &Path, dots: &Path, session: &SessionId) -> WorkerState {
+        let mut state = dotted(home, dots);
+        state.apply_core_snapshot(&[agent_row(session)]);
+        state
+            .apply_core_event(&claude_started(session, "S1"))
+            .expect("the hook projects");
+        state
+    }
+
+    fn fork_dot(state: &WorkerState, session: &SessionId) -> Value {
+        state.get(session).unwrap().to_value()["fork_dot"].clone()
+    }
+
+    #[test]
+    fn a_dot_file_drives_a_running_claude_session() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted_claude(home.path(), dots.path(), &session);
+
+        write_dot(dots.path(), "S1", "working");
+        let projections = state.sweep();
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.status(), "busy");
+        assert_eq!(entry.to_value()["fork_dot"], "working");
+        assert_eq!(entry.activity_source, ActivitySource::Declared);
+        assert!(notifications(&projections).is_empty());
+
+        write_dot(dots.path(), "S1", "waiting");
+        let projections = state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "attention");
+        assert_eq!(fork_dot(&state, &session), "waiting");
+        assert_eq!(notifications(&projections), [KIND_NEEDS_INPUT]);
+
+        write_dot(dots.path(), "S1", "done");
+        let projections = state.sweep();
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.status(), "idle");
+        assert!(entry.unread);
+        assert_eq!(entry.to_value()["fork_dot"], "done");
+        assert_eq!(notifications(&projections), [KIND_FINISHED]);
+    }
+
+    #[test]
+    fn background_is_busy_and_new_is_idle() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted_claude(home.path(), dots.path(), &session);
+
+        write_dot(dots.path(), "S1", "background");
+        let projections = state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "busy");
+        assert_eq!(fork_dot(&state, &session), "background");
+        assert!(notifications(&projections).is_empty());
+
+        write_dot(dots.path(), "S1", "new");
+        let projections = state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "idle");
+        assert_eq!(fork_dot(&state, &session), "new");
+        assert!(notifications(&projections).is_empty());
+    }
+
+    #[test]
+    fn an_error_dot_errors_and_notifies_once() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted_claude(home.path(), dots.path(), &session);
+
+        write_dot(dots.path(), "S1", "error");
+        let projections = state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "errored");
+        assert_eq!(fork_dot(&state, &session), "error");
+        assert_eq!(notifications(&projections), [KIND_NEEDS_INPUT]);
+
+        let projections = state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "errored");
+        assert!(notifications(&projections).is_empty());
+    }
+
+    #[test]
+    fn an_exited_session_ignores_its_dot_file() {
+        let dots = tempfile::tempdir().unwrap();
+        write_dot(dots.path(), "S1", "waiting");
+        let session = SessionId::new();
+        let run = |fork_dir: Option<&Path>| {
+            let mut state = WorkerState::new(PathBuf::from("home"));
+            if let Some(dir) = fork_dir {
+                state.set_fork_dir(dir.to_path_buf());
+            }
+            let mut projections = state.apply_core_snapshot(&[exited(agent_row(&session))]);
+            projections.extend(state.apply_core_event(&claude_started(&session, "S1")));
+            projections.extend(state.sweep());
+            (state, projections)
+        };
+
+        let (upstream, _) = run(None);
+        let (state, projections) = run(Some(dots.path()));
+
+        assert_eq!(fork_dot(&state, &session), Value::Null);
+        assert!(notifications(&projections).is_empty(), "{projections:?}");
+        assert_eq!(
+            state.get(&session).unwrap().status(),
+            upstream.get(&session).unwrap().status()
+        );
+    }
+
+    #[test]
+    fn no_dot_file_keeps_paneflows_behaviour() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted_claude(home.path(), dots.path(), &session);
+
+        let projections = state.sweep();
+
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.to_value()["fork_dot"], Value::Null);
+        assert_eq!(entry.activity_source, ActivitySource::None);
+        assert_eq!(entry.status(), "idle");
+        assert!(notifications(&projections).is_empty());
+    }
+
+    #[test]
+    fn a_session_before_its_first_hook_has_no_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted(home.path(), dots.path());
+        state.apply_core_snapshot(&[agent_row(&session)]);
+        write_dot(dots.path(), "S1", "working");
+
+        state.sweep();
+        assert_eq!(fork_dot(&state, &session), Value::Null);
+        assert_eq!(state.get(&session).unwrap().status(), "idle");
+
+        state
+            .apply_core_event(&claude_started(&session, "S1"))
+            .expect("the hook projects");
+        state.sweep();
+        assert_eq!(fork_dot(&state, &session), "working");
+        assert_eq!(state.get(&session).unwrap().status(), "busy");
+    }
+
+    #[test]
+    fn a_new_session_id_moves_the_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted_claude(home.path(), dots.path(), &session);
+        write_dot(dots.path(), "S1", "waiting");
+        state.sweep();
+        assert_eq!(state.get(&session).unwrap().status(), "attention");
+
+        write_dot(dots.path(), "S2", "done");
+        state
+            .apply_core_event(&claude_started(&session, "S2"))
+            .expect("the hook projects");
+        state.sweep();
+
+        assert_eq!(fork_dot(&state, &session), "done");
+        assert_eq!(state.get(&session).unwrap().status(), "idle");
+    }
+
+    #[test]
+    fn another_agents_session_ignores_a_dot_file() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut state = dotted(home.path(), dots.path());
+        let mut codex_row = core_row(&session);
+        codex_row["observed_runtime"] = serde_json::to_value(observation(CODEX, 10, 5)).unwrap();
+        state.apply_core_snapshot(&[codex_row]);
+        let mut codex_started = claude_started(&session, "S1");
+        codex_started["tool"] = json!("codex");
+        state
+            .apply_core_event(&codex_started)
+            .expect("the hook projects");
+        write_dot(dots.path(), "S1", "waiting");
+
+        let projections = state.sweep();
+
+        let entry = state.get(&session).unwrap();
+        assert_eq!(entry.runtime().map(|runtime| runtime.slug), Some("codex"));
+        assert_eq!(
+            entry
+                .activity
+                .as_ref()
+                .and_then(|activity| activity.provider_session_id.as_deref()),
+            Some("S1")
+        );
+        assert_eq!(entry.to_value()["fork_dot"], Value::Null);
+        assert_eq!(entry.status(), "idle");
+        assert!(notifications(&projections).is_empty());
+    }
+
+    #[test]
+    fn a_rebuilt_worker_does_not_renotify_a_waiting_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut last_hook = hook("SessionStart", SessionGeneration::FIRST);
+        last_hook.provider_session_id = Some("S1".to_string());
+        write_manifest(home.path(), &manifest(session.clone(), Some(last_hook))).unwrap();
+        write_dot(dots.path(), "S1", "waiting");
+
+        let mut restarted = dotted(home.path(), dots.path());
+        restarted.rebuild_from_home(home.path());
+
+        let projections = restarted.sweep();
+        assert!(notifications(&projections).is_empty(), "{projections:?}");
+        assert_eq!(restarted.get(&session).unwrap().status(), "attention");
+        assert_eq!(fork_dot(&restarted, &session), "waiting");
+
+        let projections = restarted.apply_core_snapshot(&[agent_row(&session)]);
+        assert!(
+            notifications(&projections).is_empty(),
+            "a core row without a hook keeps the held Claude session: {projections:?}"
+        );
+        assert_eq!(restarted.get(&session).unwrap().status(), "attention");
+    }
+
+    #[test]
+    fn a_core_row_names_the_claude_session_of_its_last_hook() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let mut last_hook = hook("SessionStart", SessionGeneration::FIRST);
+        last_hook.provider_session_id = Some("S1".to_string());
+        let mut row = agent_row(&session);
+        row["last_hook"] = serde_json::to_value(&last_hook).unwrap();
+        let mut state = dotted(home.path(), dots.path());
+        state.apply_core_snapshot(&[row]);
+        write_dot(dots.path(), "S1", "working");
+
+        state.sweep();
+
+        assert_eq!(fork_dot(&state, &session), "working");
+        assert_eq!(state.get(&session).unwrap().status(), "busy");
     }
 }

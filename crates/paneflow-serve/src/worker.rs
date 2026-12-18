@@ -123,6 +123,7 @@ fn open_with_build_id(home: &Path, build_id: String) -> Result<RunningWorker, Wo
         capabilities: advertised_capabilities(),
     };
     let mut state = WorkerState::new(home);
+    state.set_fork_dir(paneflow_fork::state_dir());
     let rebuilt = state.rebuild_from_home(home);
     log::info!("paneflow-serve: rebuilt {rebuilt} sessions from manifests and seeds");
     let worker = Arc::new(Worker {
@@ -155,6 +156,7 @@ fn open_with_build_id(home: &Path, build_id: String) -> Result<RunningWorker, Wo
         _owner: owner,
     };
     running.spawn_core_pump();
+    paneflow_fork::follow_state_dir(&paneflow_fork::state_dir(), running.worker(), sweep);
     Ok(running)
 }
 
@@ -585,6 +587,65 @@ mod tests {
             true
         ));
         running.stop();
+    }
+
+    fn projection_broadcasts(worker: &Worker) -> u64 {
+        worker.bus.broadcasts().event.get()
+    }
+
+    #[test]
+    fn a_dot_file_write_is_broadcast() {
+        let home = tempfile::tempdir().expect("a temporary home");
+        let dots = tempfile::tempdir().expect("a temporary state folder");
+        let previous = std::env::var_os("ZTS_STATE_DIR");
+        unsafe { std::env::set_var("ZTS_STATE_DIR", dots.path()) };
+        let running = open_with_config(home.path(), "{}");
+        match previous {
+            Some(value) => unsafe { std::env::set_var("ZTS_STATE_DIR", value) },
+            None => unsafe { std::env::remove_var("ZTS_STATE_DIR") },
+        }
+        let worker = Arc::clone(running.worker());
+        let session = paneflow_config::schema::SessionId::new();
+        {
+            let mut state = worker.lock_state();
+            state.apply_core_session(&running_row(&session, "claude"));
+            state
+                .apply_core_event(&json!({
+                    "session": session.to_string(),
+                    "kind": "ai.session_start",
+                    "tool": "claude",
+                    "pid": 42,
+                    "hook_payload": {"hook_event_name": "SessionStart", "session_id": "S1"},
+                }))
+                .expect("the hook projects");
+        }
+        running.stop();
+        let follower = worker.bus.subscribe();
+        let before = projection_broadcasts(&worker);
+
+        let written = dots.path().join("S1.main.tmp");
+        std::fs::write(&written, "waiting\n").expect("the dot is written");
+        std::fs::rename(&written, dots.path().join("S1.main")).expect("the dot is renamed");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while projection_broadcasts(&worker) == before && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            projection_broadcasts(&worker) > before,
+            "with the pump stopped, only the state-folder watcher can sweep the written dot"
+        );
+        let frame = follower
+            .frames
+            .try_iter()
+            .find(|frame| frame["type"] == "event" && frame["session"] == json!(session))
+            .expect("the session's projection reaches a follower");
+        assert_eq!(frame["fork_dot"], "waiting");
+        assert_eq!(frame["status"], "attention");
+        assert_eq!(
+            frame["notify"]["kind"],
+            crate::notifications::KIND_NEEDS_INPUT
+        );
     }
 
     fn open_with_config(home: &Path, body: &str) -> RunningWorker {

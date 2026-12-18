@@ -4756,6 +4756,7 @@ dependencies = [
 name = "paneflow-fork"
 version = "0.20.0"
 dependencies = [
+ "log",
  "notify",
  "paneflow-host",
  "serde",
@@ -4883,6 +4884,7 @@ dependencies = [
  "log",
  "paneflow-agent-config",
  "paneflow-config",
+ "paneflow-fork",
  "paneflow-home",
  "paneflow-host",
  "paneflow-ipc-client",

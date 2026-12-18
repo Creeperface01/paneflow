@@ -380,6 +380,7 @@ impl Worker {
             "declared_status": session["declared_status"],
             "program_status_capable": session["program_status_capable"],
             "updated_at_ms": session["updated_at_ms"],
+            "fork_dot": session["fork_dot"],
             "notify": projection
                 .notification
                 .as_ref()
@@ -700,6 +701,63 @@ fn stream_follow(wire: &mut Wire, worker: &Worker, shutdown: &AtomicBool, id: &V
                 let _ = wire.write_json(&json!({"type": "end", "reason": reason}));
                 return Flow::Close;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Projection;
+
+    fn worker(home: &Path) -> Worker {
+        Worker {
+            identity: WorkerIdentity {
+                name: "paneflow-serve".to_string(),
+                version: crate::protocol::LOCAL_BUILD_VERSION.to_string(),
+                build_id: "test-build".to_string(),
+                protocol: crate::protocol::WORKER_PROTOCOL_VERSION,
+                required_core_protocol: crate::protocol::REQUIRED_CORE_PROTOCOL,
+                pid: std::process::id(),
+                home: home.display().to_string(),
+                endpoint: paneflow_home::serve_endpoint_path(home)
+                    .display()
+                    .to_string(),
+                started_at_ms: 0,
+                capabilities: Vec::new(),
+            },
+            home: home.to_path_buf(),
+            core_endpoint: paneflow_home::host_endpoint_path(home),
+            state: Mutex::new(WorkerState::new(home)),
+            bus: AgentBus::default(),
+            sweeps: Counter::default(),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            shutdown_gate: Mutex::new(()),
+            shutdown_requested: Condvar::new(),
+            core_connected: AtomicBool::new(false),
+            broadcast_snapshot: Mutex::new(None),
+            usage: Mutex::new(Usage::open(home, 0)),
+            probe_slots: ProbeSlots::default(),
+        }
+    }
+
+    #[test]
+    fn a_published_frame_carries_fork_dot() {
+        let home = tempfile::tempdir().unwrap();
+        let worker = worker(home.path());
+        let follower = worker.bus.subscribe();
+        for fork_dot in [json!("waiting"), Value::Null] {
+            worker.publish(
+                &Projection {
+                    session: json!({"session": "s", "status": "attention", "fork_dot": fork_dot}),
+                    notification: None,
+                    changed: true,
+                },
+                &json!({}),
+            );
+            let frame = follower.frames.try_recv().unwrap();
+            assert_eq!(frame["type"], "event");
+            assert_eq!(frame.get("fork_dot"), Some(&fork_dot), "{frame}");
         }
     }
 }

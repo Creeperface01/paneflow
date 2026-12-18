@@ -11,6 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [dependencies]
+log.workspace = true
 notify.workspace = true
 paneflow-host.workspace = true
 serde.workspace = true

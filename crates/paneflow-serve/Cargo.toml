@@ -16,6 +16,7 @@ jiff = { workspace = true, features = ["serde"] }
 log.workspace = true
 paneflow-agent-config = { workspace = true, features = ["config-io"] }
 paneflow-config.workspace = true
+paneflow-fork.workspace = true
 paneflow-home.workspace = true
 paneflow-host.workspace = true
 paneflow-ipc-client.workspace = true
