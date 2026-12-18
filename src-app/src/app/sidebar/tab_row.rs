@@ -525,6 +525,7 @@ mod tests {
             state,
             count: 1,
             tint: None,
+            fork: None,
         })
     }
 

@@ -18,6 +18,9 @@ pub(super) struct TabStatusGroup {
 }
 
 pub(super) fn tab_group_status(summary: Option<SidebarAgentSummary>) -> AgentGroupStatus {
+    if super::fork_dot::is_idle_mark(summary) {
+        return AgentGroupStatus::Idle;
+    }
     match summary.map(|summary| summary.state) {
         Some(SidebarAgentState::NeedsInput) => AgentGroupStatus::NeedYou,
         Some(SidebarAgentState::Errored) => AgentGroupStatus::Error,
@@ -325,6 +328,7 @@ mod tests {
             state,
             count: 1,
             tint: None,
+            fork: None,
         })
     }
 
@@ -345,6 +349,50 @@ mod tests {
                 AgentGroupStatus::Working,
                 AgentGroupStatus::Idle,
             ]
+        );
+    }
+
+    #[test]
+    fn an_idle_mark_goes_to_the_idle_group() {
+        let marked = |state, dot, idle| {
+            Some(SidebarAgentSummary {
+                state,
+                count: 1,
+                tint: None,
+                fork: Some(super::super::fork_dot::ForkMark { dot, idle }),
+            })
+        };
+        assert_eq!(
+            tab_group_status(marked(
+                SidebarAgentState::Finished,
+                paneflow_fork::Dot::Done,
+                true
+            )),
+            AgentGroupStatus::Idle
+        );
+        assert_eq!(
+            tab_group_status(marked(
+                SidebarAgentState::Finished,
+                paneflow_fork::Dot::New,
+                true
+            )),
+            AgentGroupStatus::Idle
+        );
+        assert_eq!(
+            tab_group_status(marked(
+                SidebarAgentState::Thinking,
+                paneflow_fork::Dot::Background,
+                false
+            )),
+            AgentGroupStatus::Working
+        );
+        assert_eq!(
+            tab_group_status(marked(
+                SidebarAgentState::Finished,
+                paneflow_fork::Dot::Done,
+                false
+            )),
+            AgentGroupStatus::Done
         );
     }
 

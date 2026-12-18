@@ -292,6 +292,7 @@ pub(super) struct AgentRow {
     pub(super) active: bool,
     pub(super) status: AgentRowStatus,
     pub(super) details: AgentRowDetails,
+    pub(super) fork: Option<paneflow_fork::Dot>,
 }
 
 pub(super) struct AgentRows {
@@ -463,6 +464,7 @@ pub(super) fn agent_rows(
                 && workspace.active_tab_idx() == candidate.tab_idx,
             status,
             details,
+            fork: session.fork_dot,
         })
     })
     .collect();
@@ -787,12 +789,17 @@ fn render_agent_group_member(
 }
 
 fn render_agent_status(row: &AgentRow, ui: crate::theme::UiColors) -> Option<AnyElement> {
+    if let Some(dot) = row.fork {
+        let key = format!("agent-{}", row.surface_id);
+        return Some(super::fork_dot::render_dot(dot, 1, &key, ui));
+    }
     match row.status {
         AgentRowStatus::Lane(state) => Some(render_lane(
             Lane::Agent(SidebarAgentSummary {
                 state,
                 count: 1,
                 tint: row.tool.accent(),
+                fork: None,
             }),
             &format!("agent-{}", row.surface_id),
             agent_state_words(state).into(),
@@ -1624,6 +1631,7 @@ mod tests {
             active: false,
             status,
             details: AgentRowDetails::ALL,
+            fork: None,
         }
     }
 
@@ -3235,6 +3243,88 @@ mod tests {
             status.right(),
             row.right() - px(SIDEBAR_ROW_PADDING_X)
         ));
+    }
+
+    #[gpui::test]
+    fn the_agents_section_draws_a_dot_for_a_claude_row(cx: &mut TestAppContext) {
+        let (rows, background, seen_green) = {
+            let cx = cx.add_empty_window();
+            let (mut workspace, surfaces) =
+                workspace_with_agents(cx, 1, "paneflow", &["Sidebar", "Docs"]);
+            let mut working = agent(
+                TerminalAgent::ClaudeCode,
+                AgentState::Thinking,
+                true,
+                surfaces[0],
+                Duration::from_secs(600),
+            );
+            working.fork_dot = Some(paneflow_fork::Dot::Background);
+            let mut seen = agent(
+                TerminalAgent::ClaudeCode,
+                AgentState::Finished,
+                false,
+                surfaces[1],
+                Duration::from_secs(600),
+            );
+            seen.fork_dot = Some(paneflow_fork::Dot::Done);
+            workspace.agent_sessions.insert(1, working);
+            workspace.agent_sessions.insert(2, seen);
+            let workspaces = vec![workspace];
+            let shown = cx.update(|_, cx| {
+                agent_rows(
+                    &workspaces,
+                    AgentScope::active_space_only(None),
+                    Some(0),
+                    AgentRowDetails::ALL,
+                    Instant::now(),
+                    cx,
+                )
+            });
+            (shown.rows, surfaces[0], surfaces[1])
+        };
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.surface_id, row.rank, row.status, row.fork))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    background,
+                    AgentRank::Working,
+                    AgentRowStatus::Lane(SidebarAgentState::Thinking),
+                    Some(paneflow_fork::Dot::Background)
+                ),
+                (
+                    seen_green,
+                    AgentRank::Idle,
+                    AgentRowStatus::Silent,
+                    Some(paneflow_fork::Dot::Done)
+                ),
+            ]
+        );
+
+        let (cx, _, _) = harness(cx, rows, false, 800.);
+        assert!(cx.debug_bounds("fork-dot-background").is_some());
+        assert!(
+            cx.debug_bounds("fork-dot-done").is_some(),
+            "an idle row keeps its dot"
+        );
+        assert!(cx.debug_bounds("agent-no-status").is_none());
+        let selector = |name: &str, surface_id: u64| -> &'static str {
+            Box::leak(format!("{name}-{surface_id}").into_boxed_str())
+        };
+        for surface_id in [background, seen_green] {
+            let row = cx
+                .debug_bounds(selector("agent-row", surface_id))
+                .expect("row");
+            let status = cx
+                .debug_bounds(selector("agent-status", surface_id))
+                .expect("status");
+            assert_eq!(status.size.width, px(SIDEBAR_LANE_GLYPH_SIZE));
+            assert!(close(
+                status.right(),
+                row.right() - px(SIDEBAR_ROW_PADDING_X)
+            ));
+        }
     }
 
     #[gpui::test]

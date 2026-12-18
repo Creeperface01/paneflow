@@ -21,6 +21,8 @@ pub(super) fn infer_lane(
     agent: Option<SidebarAgentSummary>,
     pull_request: Option<PullRequest>,
 ) -> Option<Lane> {
+    let agent =
+        agent.filter(|summary| !super::fork_dot::yields_to_pull_request(*summary, pull_request));
     if let Some(summary) = agent {
         return Some(Lane::Agent(summary));
     }
@@ -125,6 +127,9 @@ pub(super) fn render_lane(
     tooltip: SharedString,
     ui: crate::theme::UiColors,
 ) -> AnyElement {
+    if let Some((dot, count)) = super::fork_dot::lane_dot(lane) {
+        return super::fork_dot::render_dot(dot, count, row_key, ui);
+    }
     let (color, glyph) = lane_visual(lane, ui);
     let slot = div()
         .id(SharedString::from(format!("lane-{row_key}")))
@@ -430,6 +435,7 @@ mod tests {
             state: SidebarAgentState::Thinking,
             count: 1,
             tint: crate::agent_launcher::TerminalAgent::ClaudeCode.accent(),
+            fork: None,
         };
         assert_eq!(
             infer_lane(Some(working), Some(pr(PrState::Open))),
@@ -438,6 +444,40 @@ mod tests {
         assert_eq!(
             infer_lane(None, Some(pr(PrState::Open))),
             Some(Lane::PullRequest(pr(PrState::Open)))
+        );
+    }
+
+    #[test]
+    fn an_open_pr_wins_over_an_idle_mark_but_not_over_a_working_one() {
+        let marked = |state, dot, idle| SidebarAgentSummary {
+            state,
+            count: 1,
+            tint: None,
+            fork: Some(super::super::fork_dot::ForkMark { dot, idle }),
+        };
+        let seen_green = marked(SidebarAgentState::Finished, paneflow_fork::Dot::Done, true);
+        let white = marked(SidebarAgentState::Finished, paneflow_fork::Dot::New, true);
+        let blue = marked(
+            SidebarAgentState::Thinking,
+            paneflow_fork::Dot::Working,
+            false,
+        );
+        for idle in [seen_green, white] {
+            for state in [PrState::Open, PrState::Draft, PrState::Merged] {
+                assert_eq!(
+                    infer_lane(Some(idle), Some(pr(state))),
+                    Some(Lane::PullRequest(pr(state)))
+                );
+            }
+            assert_eq!(infer_lane(Some(idle), None), Some(Lane::Agent(idle)));
+            assert_eq!(
+                infer_lane(Some(idle), Some(pr(PrState::Closed))),
+                Some(Lane::Agent(idle))
+            );
+        }
+        assert_eq!(
+            infer_lane(Some(blue), Some(pr(PrState::Open))),
+            Some(Lane::Agent(blue))
         );
     }
 
@@ -452,6 +492,7 @@ mod tests {
                 state: SidebarAgentState::Thinking,
                 count: 1,
                 tint,
+                fork: None,
             })
         };
         let accent_color: gpui::Hsla = rgb(accent).into();
@@ -472,6 +513,7 @@ mod tests {
                 state,
                 count,
                 tint: None,
+                fork: None,
             })
         };
         assert_eq!(

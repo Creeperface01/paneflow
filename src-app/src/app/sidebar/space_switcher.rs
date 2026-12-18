@@ -172,6 +172,7 @@ fn render_attention_mark(
             state,
             count: total,
             tint: None,
+            fork: None,
         }),
         ui,
     );

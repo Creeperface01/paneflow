@@ -31,6 +31,17 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `src-app/src/ai_types.rs` | `AgentSession`, field `fork_dot`, `AgentSession::new` | The session holds the dot |
 | `src-app/src/app/sidebar/agents.rs` | `AgentRank::of` | A read, finished session with a dot ranks `Idle`, not `NoStatus` |
 | `src-app/src/app/sidebar/agents.rs` | `mod tests`: `a_read_session_with_a_dot_ranks_idle` | Fork test |
+| `src-app/src/app/sidebar/mod.rs` | module list, `mod fork_dot` | Declares the fork's sidebar module |
+| `src-app/src/app/sidebar/meta.rs` | `SidebarAgentSummary`, field `fork` | Carries the winning dot (`ForkMark`) to the row's lane and status group |
+| `src-app/src/app/sidebar/meta.rs` | `sidebar_agent_summary` | Collects each session's dot and rank and lets `fork_dot::summary` answer when a Claude dot wins the row; an idle dot (⚪, or 🟢 once seen) still gets a summary, with state `Finished` as a placeholder that is never drawn. When another agent wins, PaneFlow's own summary is returned |
+| `src-app/src/app/sidebar/lane.rs` | `infer_lane` | An open pull request wins over an idle dot; any other dot wins over it, as PaneFlow's status does |
+| `src-app/src/app/sidebar/lane.rs` | `render_lane` | Draws the dot in place of PaneFlow's spinner or badge whenever the summary carries one, on tab rows and workspace rows |
+| `src-app/src/app/sidebar/status_groups.rs` | `tab_group_status` | An idle dot puts the tab in the Idle group |
+| `src-app/src/app/sidebar/agents_section.rs` | `AgentRow`, field `fork`, `agent_rows` | The Agents section row carries its session's dot |
+| `src-app/src/app/sidebar/agents_section.rs` | `render_agent_status` | Draws the row's dot in place of the spinner, the badge or `No status`, idle rows included |
+| `src-app/src/app/sidebar/space_switcher.rs` | `render_attention_mark` | `fork: None` on its summary; the hidden-space button keeps PaneFlow's glyphs |
+| `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `tab_row.rs`, `agents_section.rs` | `mod tests`: `fork: None` on the existing summary and row literals | The new field |
+| `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `agents_section.rs` | `mod tests`: `a_summary_of_only_seen_green_is_an_idle_mark`, `an_open_pr_wins_over_an_idle_mark_but_not_over_a_working_one`, `an_idle_mark_goes_to_the_idle_group`, `the_agents_section_draws_a_dot_for_a_claude_row` | Fork tests |
 
 ## Rebase onto a new release
 

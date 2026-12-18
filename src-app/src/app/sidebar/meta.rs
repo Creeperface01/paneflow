@@ -16,6 +16,7 @@ pub(super) struct SidebarAgentSummary {
     pub(super) state: SidebarAgentState,
     pub(super) count: usize,
     pub(super) tint: Option<u32>,
+    pub(super) fork: Option<super::fork_dot::ForkMark>,
 }
 
 impl SidebarAgentSummary {
@@ -74,6 +75,7 @@ where
     let mut working_tool = None;
     let mut mixed_working_tools = false;
     let slot_of = |rank| SUMMARY_RANKS.iter().position(|&shown| shown == rank);
+    let mut fork_ranks = Vec::new();
     for session in sessions {
         let unread_at = session
             .surface_id
@@ -82,6 +84,7 @@ where
             *slot = true;
         }
         let rank = AgentRank::of(session, unread_at.is_some());
+        fork_ranks.push((session.fork_dot, rank));
         if rank == AgentRank::Working {
             mixed_working_tools |= working_tool.is_some_and(|tool| tool != session.tool);
             working_tool = Some(session.tool);
@@ -92,6 +95,10 @@ where
     }
     if let Some(at) = slot_of(AgentRank::Done) {
         counts[at] += claimed.iter().filter(|&&claimed| !claimed).count();
+    }
+    let unclaimed = claimed.iter().filter(|&&claimed| !claimed).count();
+    if let Some(summary) = super::fork_dot::summary(&fork_ranks, unclaimed) {
+        return Some(summary);
     }
 
     let (rank, count) = SUMMARY_RANKS
@@ -106,6 +113,7 @@ where
         state: lane_state(rank)?,
         count,
         tint,
+        fork: None,
     })
 }
 
@@ -289,6 +297,7 @@ mod tests {
                 state: SidebarAgentState::NeedsInput,
                 count: 2,
                 tint: None,
+                fork: None,
             })
         );
     }
@@ -331,6 +340,7 @@ mod tests {
                 state: SidebarAgentState::Finished,
                 count: 2,
                 tint: None,
+                fork: None,
             }),
             "done outranks working and counts the sessions of its rank"
         );
@@ -349,6 +359,7 @@ mod tests {
                 state: SidebarAgentState::Thinking,
                 count: 1,
                 tint: claude_tint(),
+                fork: None,
             })
         );
     }
@@ -369,6 +380,7 @@ mod tests {
                 state: SidebarAgentState::Finished,
                 count: 1,
                 tint: None,
+                fork: None,
             })
         );
         let elsewhere = [on_surface(AgentState::Thinking, 8)];
@@ -376,6 +388,25 @@ mod tests {
             sidebar_agent_summary(elsewhere.iter(), [Some(9)]).map(|summary| summary.state),
             Some(SidebarAgentState::Finished),
             "a result whose session is gone still counts as done"
+        );
+    }
+
+    #[test]
+    fn a_summary_of_only_seen_green_is_an_idle_mark() {
+        let mut seen = on_surface(AgentState::Finished, 1);
+        seen.program_status_capable = false;
+        seen.fork_dot = Some(paneflow_fork::Dot::Done);
+        assert_eq!(
+            sidebar_agent_summary([&seen], []),
+            Some(SidebarAgentSummary {
+                state: SidebarAgentState::Finished,
+                count: 1,
+                tint: None,
+                fork: Some(super::super::fork_dot::ForkMark {
+                    dot: paneflow_fork::Dot::Done,
+                    idle: true,
+                }),
+            })
         );
     }
 
@@ -393,6 +424,7 @@ mod tests {
                 state: SidebarAgentState::Finished,
                 count: 3,
                 tint: None,
+                fork: None,
             })
         );
     }
@@ -429,6 +461,7 @@ mod tests {
                 state: SidebarAgentState::Thinking,
                 count: 2,
                 tint: None,
+                fork: None,
             })
         );
 
@@ -460,6 +493,7 @@ mod tests {
                 state: SidebarAgentState::NeedsInput,
                 count: 1,
                 tint: None,
+                fork: None,
             }),
             "a tab must not inherit a sibling tab's session, nor an unattributed one"
         );
@@ -479,6 +513,7 @@ mod tests {
                 state: SidebarAgentState::Thinking,
                 count: 1,
                 tint: claude_tint(),
+                fork: None,
             })
         );
 
@@ -498,6 +533,7 @@ mod tests {
                 state: SidebarAgentState::NeedsInput,
                 count: 1,
                 tint: None,
+                fork: None,
             })
         );
     }
@@ -709,6 +745,7 @@ mod tests {
             state: SidebarAgentState::Thinking,
             count: 1,
             tint: claude_tint(),
+            fork: None,
         }
     }
 
