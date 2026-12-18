@@ -15,7 +15,7 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `crates/paneflow-serve/src/state.rs` | `merge_core_row` | Carries the held `fork` within one generation only, so a restarted session starts without the old dot, and takes the Claude session id of the core row's `last_hook`; a `last_hook` that ended its session forgets the id, so a new Claude in the same shell waits for its own first hook |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::follow_fork_dot` (new) | Re-reads the dot while the session runs and its foreground runtime is Claude, for `derive` and `rebuild_from_home` |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::agent_declaration` | The dot's declaration wins over the agent's own, so `Status`, notifications, unread, `paneflow ps` and `paneflow wait` follow the dot |
-| `crates/paneflow-serve/src/state.rs` | `SessionEntry::to_value` | Puts `fork_dot` on the wire for the desktop and `paneflow ps --json` |
+| `crates/paneflow-serve/src/state.rs` | `SessionEntry::to_value` | Puts `fork_dot` on the worker's session snapshot, which the desktop reads |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState`, field `fork_dir`, `WorkerState::new`, `WorkerState::set_fork_dir` | The worker knows the state folder |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState::rebuild_from_home` | Reads each rebuilt session's dot and adopts its verdict before the first derive, so a restart records, notifies and counts nothing |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState::derive` | Re-reads the dot before each verdict, so a Claude that exited to its shell drops the dot |
@@ -29,6 +29,8 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `src-app/src/app/host_agents.rs` | `projected_session` | Copies the row's dot into the session |
 | `src-app/src/app/host_agents.rs` | `mod tests`: `row_from_snapshot_reads_fork_dot`, `row_from_event_reads_fork_dot` | Fork tests |
 | `src-app/src/ai_types.rs` | `AgentSession`, field `fork_dot`, `AgentSession::new` | The session holds the dot |
+| `src-app/src/app/ipc_handler/surface_methods.rs` | `build_fleet_rows` | Puts the session's `fork_dot` (null without a dot) on each hooked row of `fleet.list`, which `paneflow ps --json` prints |
+| `src-app/src/app/ipc_handler/surface_methods.rs` | `mod tests`: `build_fleet_rows_puts_the_fork_dot_on_hooked_rows` | Fork test |
 | `src-app/src/app/sidebar/agents.rs` | `AgentRank::of` | A read, finished session with a dot ranks `Idle`, not `NoStatus` |
 | `src-app/src/app/sidebar/agents.rs` | `mod tests`: `a_read_session_with_a_dot_ranks_idle` | Fork test |
 | `src-app/src/app/sidebar/mod.rs` | module list, `mod fork_dot` | Declares the fork's sidebar module |

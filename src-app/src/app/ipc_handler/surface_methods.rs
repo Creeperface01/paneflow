@@ -597,6 +597,7 @@ fn build_fleet_rows(
                         .waiting_since
                         .map(|w| now.saturating_duration_since(w).as_millis() as u64),
                     "idle_ms": now.saturating_duration_since(s.last_activity).as_millis() as u64,
+                    "fork_dot": s.fork_dot.map(paneflow_fork::Dot::wire),
                 }),
             ));
         }
@@ -1855,6 +1856,36 @@ mod tests {
         assert_eq!(unhooked[0]["pid"], serde_json::Value::Null);
         assert_eq!(unhooked[0]["reason"], "no_hook");
         assert_eq!(hooked[0]["reason"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn build_fleet_rows_puts_the_fork_dot_on_hooked_rows() {
+        use crate::agent_launcher::TerminalAgent;
+        use crate::ai_types::{AgentSession, AgentState};
+        let mut sessions = HashMap::new();
+        let mut dotted = AgentSession::new(TerminalAgent::ClaudeCode, AgentState::WaitingForInput);
+        dotted.fork_dot = Some(paneflow_fork::Dot::Waiting);
+        sessions.insert(1u32, dotted);
+        sessions.insert(
+            2u32,
+            AgentSession::new(TerminalAgent::ClaudeCode, AgentState::Thinking),
+        );
+        let detected = HashSet::new();
+        let fleets = [WsFleet {
+            idx: 0,
+            sessions: &sessions,
+            detected: &detected,
+        }];
+        let rows = build_fleet_rows(&fleets, &HashMap::new(), std::time::Instant::now());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["pid"], 1);
+        assert_eq!(rows[0]["fork_dot"], "waiting");
+        assert_eq!(rows[1]["pid"], 2);
+        assert_eq!(
+            rows[1].get("fork_dot"),
+            Some(&serde_json::Value::Null),
+            "a session without a dot carries an explicit null"
+        );
     }
 
     #[test]
