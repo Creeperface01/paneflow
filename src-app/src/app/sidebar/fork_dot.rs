@@ -1102,7 +1102,6 @@ mod tests {
 
     #[test]
     fn a_stopped_winner_never_says_thinking_but_keeps_its_working_group() {
-        use super::super::agents_section::AgentGroupStatus;
         use super::super::status_groups::tab_group_status;
         use crate::app::pull_request::PrState;
         let open_pr = Some(PullRequest {

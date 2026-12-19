@@ -384,7 +384,7 @@ impl TerminalView {
     pub(super) fn conversation_host_attached(&mut self, cx: &mut Context<Self>) {
         match self.conversation.restore {
             Some(RestorePhase::AwaitingHost { duplicate_of: None })
-                if crate::app::fork_resume::is_waiting(self.agent_session(), cx) =>
+                if crate::app::fork_resume::rearms_on_reattach(self, cx) =>
             {
                 self.conversation.restore = Some(RestorePhase::Settling);
                 self.spawn_resume_settle(cx);
@@ -1567,6 +1567,44 @@ mod tests {
             view.mark_conversation_duplicate("pane 1 of main".to_string(), cx);
             view.conversation_host_attached(cx);
             assert!(!view.conversation_restore_pending());
+        });
+    }
+
+    #[gpui::test]
+    fn a_reattached_pane_that_restores_its_agent_never_rearms_and_leaves_the_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
+        let pane = view(cx);
+        for confirmed in [false, true] {
+            fork_waiting_on(waiting.as_slice(), cx);
+            pane.update(cx, |view, cx| {
+                view.restore_agent_session(waiting.clone(), true);
+                view.terminal.detected_agent = Some(TerminalAgent::ClaudeCode);
+                view.terminal.agent_confirmed = confirmed;
+                view.conversation_host_attached(cx);
+                assert!(
+                    !view.conversation_restore_pending(),
+                    "a kept session that still runs its agent is never typed into, confirmed {confirmed}"
+                );
+                assert!(
+                    !crate::app::fork_resume::is_waiting(waiting.as_ref(), cx),
+                    "its conversation leaves the waiting list, confirmed {confirmed}"
+                );
+            });
+        }
+
+        fork_waiting_on(waiting.as_slice(), cx);
+        pane.update(cx, |view, cx| {
+            view.restore_agent_session(waiting.clone(), true);
+            view.terminal.detected_agent = None;
+            view.terminal.agent_confirmed = false;
+            view.conversation_host_attached(cx);
+            assert!(
+                view.conversation_restore_pending(),
+                "the same pane with no agent still resumes"
+            );
+            assert!(crate::app::fork_resume::is_waiting(waiting.as_ref(), cx));
         });
     }
 }

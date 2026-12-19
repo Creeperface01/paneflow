@@ -480,13 +480,33 @@ fn live_twin_location(
     })
 }
 
-fn take_off_the_list(terminal: &Entity<TerminalView>, cx: &mut App) {
+fn take_off_the_list(terminal: &Entity<TerminalView>, cx: &mut App) -> bool {
     let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
-        return;
+        return false;
     };
-    if is_waiting(Some(&recorded), cx) && cx.global_mut::<ForkResume>().resumed(&recorded) {
+    unlist(&recorded, cx)
+}
+
+fn unlist(recorded: &AgentSessionRef, cx: &mut App) -> bool {
+    let removed = is_waiting(Some(recorded), cx) && cx.global_mut::<ForkResume>().resumed(recorded);
+    if removed {
         persist_waiting(cx);
     }
+    removed
+}
+
+pub(crate) fn rearms_on_reattach(view: &TerminalView, cx: &mut App) -> bool {
+    let Some(recorded) = view.agent_session().cloned() else {
+        return false;
+    };
+    if !is_waiting(Some(&recorded), cx) {
+        return false;
+    }
+    if view.terminal.detected_agent.is_none() {
+        return true;
+    }
+    unlist(&recorded, cx);
+    false
 }
 
 impl PaneFlowApp {
@@ -533,7 +553,9 @@ impl PaneFlowApp {
         terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
-        take_off_the_list(terminal, cx);
+        if take_off_the_list(terminal, cx) {
+            cx.notify();
+        }
     }
 
     pub(crate) fn fork_agent_session_changed(
@@ -852,6 +874,34 @@ mod tests {
         );
         assert!(!continuing.resumed(&fx("/other")));
         assert!(continuing.resumed(&fx("/repo")));
+    }
+
+    #[gpui::test]
+    fn taking_a_conversation_off_the_list_says_whether_it_was_listed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (listed, unlisted) = (terminal(cx), terminal(cx));
+        listed.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        unlisted.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(SECOND_ID)), true);
+        });
+        assert!(
+            !cx.update(|_, cx| take_off_the_list(&listed, cx)),
+            "without the fork's list nothing is taken off"
+        );
+
+        cx.update(|_, cx| cx.set_global(ForkResume::waiting_on(&[claude(FIRST_ID)])));
+        assert!(!cx.update(|_, cx| take_off_the_list(&unlisted, cx)));
+        assert!(cx.update(|_, cx| take_off_the_list(&listed, cx)));
+        assert!(
+            !cx.update(|_, cx| take_off_the_list(&listed, cx)),
+            "a conversation already taken off is not taken off again"
+        );
     }
 
     #[gpui::test]
