@@ -2,7 +2,9 @@
 
 ## What the fork changes
 
-This fork shows Jan's six Claude Code statuses as coloured badges in the PaneFlow sidebar: 🔵 working, 🟡 waiting, 🟢 done, 🟣 background, 🔴 error, ⚪ new. The dots are read from the state files written by the `zed-thread-status` hook, in `${ZTS_STATE_DIR:-${TMPDIR:-/tmp}/zed-thread-status}`. The fork code lives in `crates/paneflow-fork/` and `src-app/src/app/sidebar/fork_dot.rs`. Every other change to upstream code is a hook point listed below. The fork never installs upstream updates. The design and the implementation plan are in `docs/fork/`.
+This fork shows Jan's six Claude Code statuses as coloured badges in the PaneFlow sidebar: 🔵 working, 🟡 waiting, 🟢 done, 🟣 background, 🔴 error, ⚪ new. The dots are read from the state files written by the `zed-thread-status` hook, in `${ZTS_STATE_DIR:-${TMPDIR:-/tmp}/zed-thread-status}`. The fork code lives in `crates/paneflow-fork/` (including `last_dots.rs`), `src-app/src/app/sidebar/fork_dot.rs`, `src-app/src/app/fork_claude_tab.rs` and `src-app/src/app/fork_resume.rs`. Every other change to upstream code is a hook point listed below. The fork never installs upstream updates. The design and the implementation plan are in `docs/fork/`.
+
+The fork keeps two files in the PaneFlow home: `<home>/fork/last-dots.json`, written by the worker, holds each Claude session's last dot, and `<home>/fork/waiting.json`, written by the app, lists the conversations that wait for their tab to be opened.
 
 ## Hook points
 
@@ -94,7 +96,7 @@ cargo build --release --target aarch64-apple-darwin -p paneflow-app -p paneflow-
 
 The bundle is `dist/PaneFlow.app`; `dist/` is ignored by git.
 
-Manual check on a separate home, which leaves `~/.paneflow` and the installed app alone.
+Manual check on a separate home, `PANEFLOW_HOME=$HOME/.paneflow-fork-dev`, which leaves `~/.paneflow` and the installed app alone.
 
 Before you start:
 
@@ -118,7 +120,17 @@ Then open the bundle:
 open -n --env PANEFLOW_HOME=$HOME/.paneflow-fork-dev dist/PaneFlow.app
 ```
 
-Afterwards, `grep -c paneflow-fork-dev ~/.claude/settings.json ~/.claude.json` should print `0` for both files. If it does not, restore the hooks before you delete `~/.paneflow-fork-dev`. Run this from a terminal outside the dev app:
+Check resume and badges:
+
+1. `+` on a project starts Claude Code directly, and `Cmd+Option+T` still opens the picker.
+2. Three Claude tabs end up Done, Needs you and Working, shown as filled badges on the tab, folded project and Agents rows.
+3. Quit with "Stop everything and quit", then reopen. The tab on screen resumes at once. The others show outlined Done, Needs you and blue "⚠ Stopped" badges, with no notification. Opening one resumes it, and its live badge takes over. Also open one within the first two seconds.
+4. Quit with "Keep sessions running" while one tab still waits, then reopen. It still waits with its badge, and opening it resumes it.
+5. Close a waiting tab and restart. It does not come back.
+6. In the light theme, and with a narrow sidebar and long titles, the badges are readable and whole.
+7. Afterwards, `grep -c paneflow-fork-dev ~/.claude/settings.json ~/.claude.json` prints `0` for both files.
+
+If the last check does not print `0`, restore the hooks before you delete `~/.paneflow-fork-dev`. Run this from a terminal outside the dev app:
 
 ```bash
 env -u PANEFLOW_HOME /Applications/PaneFlow.app/Contents/MacOS/paneflow integrations install claude-code --force
@@ -132,7 +144,7 @@ Ask Jan first, then do it together.
 2. `mv /Applications/PaneFlow.app ~/Applications/PaneFlow-official.app` keeps the official app for rollback.
 3. `cp -R dist/PaneFlow.app /Applications/PaneFlow.app`
 4. Write `{"agent_panel": {"notify_when_agent_waiting": "PrimaryScreen"}}` to `~/.paneflow/paneflow.json`, merging if the file exists by then.
-5. Open it and resume the sessions with `claude --resume`.
+5. Open it. Each Claude conversation resumes when its tab is opened, and one that was waiting at the quit shows its remembered badge until then. The very first start shows ⚪ Idle for every waiting tab, because the previous worker saved no last dots.
 6. Note the date, base tag and commit below.
 
 Installed on: 2026-12-19, base tag v0.20.0, commit 74b4544b, built with runtime_shaders.
@@ -152,10 +164,20 @@ Base tag: v0.20.0
 
    It prints the merged tree id, then one conflicted file per line, and exits 1 when anything conflicts. The rebase replays one commit at a time, so it can still stop in a file the dry run did not list. `--merge-base` needs git 2.40 or later. On git 2.38 or 2.39, drop it: when `<new-tag>` descends from `<base tag>`, git finds the same merge base itself.
 3. `git rebase --onto <new-tag> <base tag> fork`
-4. Fix any broken hook point, using the table above. Upstream `main` deleted `src-app/src/app/sidebar/status_groups.rs` in 968ac47a (EP-005, the activity view in `src-app/src/app/activity.rs` and `src-app/src/app/layout_pins/activity.rs` replaces the status grouping). At the first base that contains it, the `tab_group_status` hook point and its test go with the file: decide with Jan where an idle or Stopped mark belongs in the activity view, then update their rows in the table.
-5. If `git diff <base tag> <new-tag> -- native/libghostty/manifest.toml` shows the pin moved, run `scripts/fetch-libghostty.sh` again.
-6. Once the base has `scripts/check-source-hygiene.sh`, run `bash scripts/check-source-hygiene.sh` and keep its allowlist up to date. It refuses documentation outside its prose files and comments in code and configuration. Add `FORK.md` and `docs/fork/` to its allowlist (on upstream `main` today, the `prose_files` set and the `prose_prefixes` tuple), and add that change to the table as a hook point.
-7. Run the gate. On this Mac, without Xcode:
+4. Fix any broken hook point, using the table above. Upstream `main` deleted `src-app/src/app/sidebar/status_groups.rs` in 968ac47a (EP-005, the activity view in `src-app/src/app/activity.rs` and `src-app/src/app/layout_pins/activity.rs` replaces the status grouping). At the first base that contains it, the `tab_group_status` and `open_new_tab_in` hook points and their tests go with the file: decide with Jan where an idle or Stopped mark belongs in the activity view and where the status group's `+` starts Claude Code, then update their rows in the table.
+5. Re-check these invariants of the resume and badge code after every rebase:
+
+   1. Every typed resume goes through the drain's Write arm (`drain_conversation_restore`).
+   2. The `AwaitingHost` arm of `conversation_host_attached` still means "a kept session is assumed to run".
+   3. `visit_surfaces` matches `sync_terminal_visibility`'s shown-workspace and active-tab rule.
+   4. `RestorePhase::Ready` survives while a pane is parked.
+   5. The serde shape of `AgentSessionRef` is unchanged. A change silently empties `waiting.json`, and conversations stop waiting across Keep restarts.
+   6. The `0x4000_0000` key band (`FORK_WAITING_KEY_BAND`) stays clear of upstream's session keys.
+   7. When `status_groups.rs` goes, `open_new_tab_in`'s hook must move.
+
+6. If `git diff <base tag> <new-tag> -- native/libghostty/manifest.toml` shows the pin moved, run `scripts/fetch-libghostty.sh` again.
+7. Once the base has `scripts/check-source-hygiene.sh`, run `bash scripts/check-source-hygiene.sh` and keep its allowlist up to date. It refuses documentation outside its prose files and comments in code and configuration. Add `FORK.md` and `docs/fork/` to its allowlist (on upstream `main` today, the `prose_files` set and the `prose_prefixes` tuple), and add that change to the table as a hook point.
+8. Run the gate. On this Mac, without Xcode:
 
    ```bash
    cargo fmt --check
@@ -167,12 +189,12 @@ Base tag: v0.20.0
    ```
 
    With Xcode installed, the plain workspace forms work: `cargo clippy --workspace --all-targets --locked -- -D warnings` and `ZTS_STATE_DIR="$(mktemp -d)" cargo nextest run --workspace --locked --profile ci`. The empty `ZTS_STATE_DIR` keeps upstream's worker tests off the real state folder, where a live Claude's writes add sweeps that `one_sweep_counts_one_sweep_and_one_snapshot_broadcast_in_worker_status` counts.
-8. Update the base tag line above to `<new-tag>` and the "Known upstream failures" below, then commit the change.
-9. Push the rewritten branch with `git push --force-with-lease origin fork`. The push goes over SSH, because the HTTPS token lacks the `workflow` scope. Set that up once with `git remote set-url --push origin git@github.com:Creeperface01/paneflow.git`.
+9. Update the base tag line above to `<new-tag>` and the "Known upstream failures" below, then commit the change.
+10. Push the rewritten branch with `git push --force-with-lease origin fork`. The push goes over SSH, because the HTTPS token lacks the `workflow` scope. Set that up once with `git remote set-url --push origin git@github.com:Creeperface01/paneflow.git`.
 
 ## Known upstream failures
 
-None at v0.20.0.
+`paneflow-ai-hook::integration hand_typed_claude_events_use_the_host_protocol` has an upstream `elapsed < 500 ms` check (allowlisted in `scripts/wallclock-allowlist.txt`) and flakes under load on this Mac. The ci profile fails on the flake, so rerun the crate alone: `cargo nextest run -p paneflow-ai-hook --locked --profile ci`. It passes alone.
 
 ## Troubleshooting
 
