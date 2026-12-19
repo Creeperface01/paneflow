@@ -459,3 +459,131 @@ This is the last product step. It can be dropped without touching Tasks 1–5.
   4. Jan reopens it. This first restart shows ⚪ Idle for every waiting tab, because the previous
      worker saved no dots.
   5. Fill FORK.md's "Installed on:" line and push.
+
+### Task 8: Keep a tab's earlier status after its resume (design addendum)
+
+Added after Jan's first manual check. A tab that showed "Needs you" before a "Stop everything"
+restart showed ⚪ Idle after it. The tab was on screen, so it resumed at once. Claude's resume made
+`status.sh` write `new`, and nothing remembered the earlier status. The design doc's "Addendum: the
+status after a resume" is the spec. The worker and `crates/paneflow-fork` stay unchanged.
+
+**Files:**
+- Modify:
+  - `src-app/src/app/fork_resume.rs`: the carried store, `fork_mark_resumed`, the standing and
+    shadow rules, and tests.
+  - `src-app/src/app/sidebar/fork_dot.rs`: `Badge.resumed` and the five tooltips after a resume.
+  - `src-app/src/app/ai_types.rs`: `AgentSession.fork_resumed: bool`, default `false`.
+  - `src-app/src/app/conversation_restore.rs`: one call in the drain's Write arm.
+  - `FORK.md`: the hook rows, the intro's home files, rebase invariant 8, and manual check 3.
+
+**Interfaces:**
+- Consumes: `ForkResume` (`remembered`, `last_dot`, `snapshot`/`persist_waiting`'s ordered atomic
+  write), `remembered_session`, `remember_parked`, `forget_ended`, `remembered_stands`,
+  `shadowed_by_live`, `keyed_sidebar_sessions`, `sidebar_session`, `same_conversation`, and
+  `Badge::of_session`.
+- Produces:
+  - `ForkResume.carried: HashMap<String, Dot>`, keyed by conversation id. It is read in
+    `load(Some(home))` from `carried_path_in(home) = home/fork/carried.json`, with the JSON
+    `{"version":1,"carried":{"<id>":"<wire dot>"}}` in `Dot`'s wire names. The cap is 1000
+    entries.
+  - `ForkResume::saved_dot(&self, id: &str) -> Option<Dot>`. When `last_dot(id)` is `Some(New)` or
+    `None`, it returns `carried.get(id)` if present, else `last_dot(id)`. Any other `last_dot`
+    wins.
+  - `ForkResume.resumed: HashMap<u64, bool>` maps a surface to whether a live session has been seen
+    since the resume.
+  - `AgentSession.fork_resumed: bool`.
+  - `Badge.resumed: bool`, set from `session.fork_resumed` in `of_session`.
+  - `impl App { pub(crate) fn fork_mark_resumed(&mut self, terminal: &Entity<TerminalView>, cx: &mut Context<Self>) }`
+
+- [ ] **Step 1: Write the failing tests.**
+  - In `fork_dot.rs`:
+    - `a_resumed_badge_says_what_was_lost`: for `Badge { dot, remembered: true, resumed: true }`,
+      `tooltip()` returns exactly:
+      - Waiting: "Needed you before the restart; the question was lost, so ask again"
+      - Error: "Error before the restart; resumed and waiting for your next message"
+      - Done: "Done before the restart; resumed and waiting for your next message"
+      - Working: "Was working when PaneFlow stopped; resumed, tell Claude to continue"
+      - Background: "Was running a background task when PaneFlow stopped; resumed, tell Claude to continue"
+
+      `New` returns `Dot::New.tooltip()`.
+    - `a_resumed_badge_keeps_its_word_and_outline`: a resumed badge's `word()` and `glyph()` equal
+      the plain remembered badge's (Working says "Stopped").
+  - In `fork_resume.rs`, plain `#[test]`s:
+    - `carried_statuses_round_trip_through_their_file`.
+    - `a_missing_or_corrupt_carried_file_reads_as_empty`.
+    - `a_carried_status_stands_in_for_a_saved_idle`:
+      - last `New`, carried `Waiting` → `Waiting`;
+      - last `None`, carried `Error` → `Error`;
+      - last `Done`, carried `Waiting` → `Done`;
+      - last `New`, nothing carried → `New`.
+  - In `fork_resume.rs`, gpui tests. Use homeless globals (`load(None)`, or `waiting_on`, with
+    `last_dots`/`carried` inserted directly), per the I1 rule.
+    - `the_tab_shown_at_startup_keeps_its_saved_status_after_its_resume`: a saved `Waiting` and a
+      shown tab. After the drain types the resume, `fork_waiting` holds an entry for the surface
+      with `fork_dot == Some(Waiting)`, `fork_remembered` and `fork_resumed`, and `carried` holds
+      the id.
+    - `a_held_tab_keeps_its_badge_after_its_resume`: a parked `Done` is released by showing it. The
+      entry stays, now `fork_resumed`.
+    - `a_resumed_badge_stays_while_the_live_session_is_idle`: a live `AgentSession` on the surface
+      with `fork_dot` `None`, then `Some(New)`. After `fork_release_shown`, the entry stands, and
+      `sidebar_sessions` yields exactly one session for the surface: the remembered `Waiting`.
+    - `a_resumed_badge_ends_when_claude_acts`: the live `fork_dot` becomes `Working`. The entry is
+      gone, `carried` no longer holds the id, and `sidebar_sessions` yields the live `Working`.
+    - `a_resumed_badge_ends_when_claude_exits_without_acting`: the live session is seen at `New`,
+      then leaves `agent_sessions`. The entry is gone and nothing is carried.
+    - `a_saved_idle_shows_the_live_badge_after_the_resume`: the saved dot is `New`. After the
+      resume there is no entry and nothing carried.
+    - `a_resumed_badge_survives_another_cwd`: the live signal records the same id with a different
+      cwd. The entry stands, because the check is `same_conversation`, not `==`.
+    - `an_offered_resume_carries_nothing`: the M1 path (`OfferResume`) leaves no entry and nothing
+      carried.
+    - `a_live_owner_elsewhere_carries_nothing`: the drain's live-owner arm types nothing, so there
+      is no entry.
+- [ ] **Step 2: Run them.** They fail: the names don't exist yet.
+- [ ] **Step 3: Implement.**
+  - **Where the resume is marked.** Call `self.fork_mark_resumed(&terminal, cx)` right after
+    `write_conversation_resume` in the drain Write arm's no-owner branch, and nowhere else.
+  - **What `fork_mark_resumed` does.** It reads the terminal's recorded ref and
+    `saved_dot(&ref.id)`.
+    - For a Claude conversation whose dot is Waiting, Error, Done, Working or Background: insert or
+      update the surface's `fork_waiting` entry with `fork_resumed = true`, set
+      `remembered[surface]`, set `resumed[surface] = false`, set `carried[id]`, and persist.
+    - Otherwise: remove any entry for the surface, remove `carried[id]` and persist if it changed.
+    - `cx.notify()` when anything changed.
+  - **When a resumed entry stands.** In `remembered_stands`, check the banner as today
+    (`ResumeFailed`, `FolderMissing` and `OfferResume` end it). Compare `remembered[surface]`
+    with `same_conversation` instead of `==`.
+    - With a live session on the surface: the entry stands while that session's `fork_dot` is
+      `None` or `Some(New)`, and marks it seen.
+    - With no live session: the entry stands only while not seen.
+  - **Held entries.** They keep today's rule: a live session ends them.
+  - **When an entry ends.** It also removes `resumed[surface]` and `carried[id]`, and persists.
+    Restructure `forget_ended`/`fork_forget_ended` as needed.
+  - **Shadowing.** `shadowed_by_live` doesn't hide a resumed entry whose live session is `None` or
+    `New`. `keyed_sidebar_sessions` and `sidebar_session` hide that live session instead. Every
+    sidebar reader then sees one session per surface.
+  - **Saved statuses.** `remember_parked` and `fork_mark_resumed` read `saved_dot`, not `last_dot`.
+  - **Writing `carried.json`.** Persist through the same ordered off-thread writer as
+    `waiting.json` (generation guard, `paneflow_home::write_atomically`, `smol::unblock`). Never
+    write on the render thread.
+  - **The upstream exit path.** Check how upstream removes or keeps an `AgentSession` when Claude
+    exits to the shell. If it keeps a finished session, "exits" means that state, and the exit test
+    uses the real path.
+- [ ] **Step 4: Run** the new tests, then `fork_resume`, `fork_dot`, `agents` and `conversation`,
+  then the full gate. Expected: all pass. The known `paneflow-ai-hook` flake is rerun alone.
+- [ ] **Step 5: Update FORK.md.**
+  - Add the `conversation_restore.rs` row for `fork_mark_resumed`.
+  - Extend the `ai_types.rs` row with `fork_resumed`.
+  - Add `<home>/fork/carried.json`, written by the app, to the intro.
+  - Add rebase invariant 8: "`fork_mark_resumed` runs only where a resume is typed."
+  - Manual check 3 becomes: "The tab on screen resumes at once and keeps its outlined badge until
+    you send Claude a message. The others show outlined Done, Needs you and blue '⚠ Stopped'…"
+- [ ] **Step 6: Commit.** `feat(fork): keep a tab's earlier status after its resume`, with no
+  attribution. Don't push.
+
+**Review focus for this task:**
+- A Keep restart, whose kept session is never typed into: nothing is carried.
+- A resume typed into a pane that has no saved status: the live badge shows at once.
+- A badge that never ends: Claude acts, exits, or the tab closes.
+- Exactly one sidebar session per surface.
+- Upstream behaviour without the global.

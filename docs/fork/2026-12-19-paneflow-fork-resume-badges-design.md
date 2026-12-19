@@ -253,3 +253,51 @@ From FORK.md, upstream AGENTS.md and the dots design, all binding:
 - Exact pill metrics within DESIGN.md, and tests for each part.
 - FORK.md updates: the hook-point table, the switch-over's check list, and the manual check for
   this work (restart with "Stop everything", then with "Keep sessions running", then open tabs).
+
+## Addendum: the status after a resume (2026-12-19, after Jan's first check)
+
+**What Jan saw.** A tab that showed "Needs you" before a "Stop everything" restart showed ⚪ Idle
+after it.
+- The tab was on screen at startup, so PaneFlow resumed it at once, as designed.
+- Claude's resume fires SessionStart, and `status.sh` resets a resumed session to `new` (line 154:
+  "A new, resumed or cleared session: nothing waits any more").
+- The worker then saved `new` over the saved `waiting`.
+
+Idle is true of Claude: the pending question died with the old process, and a resumed Claude waits
+at an empty prompt. But Jan loses what he needs to see, which is that this conversation was
+waiting on him.
+
+**Decided (Jan picked option 2 of three).** After PaneFlow types a conversation's resume, the tab
+keeps its earlier status as an outlined badge until Claude does something new. Then the live badge
+takes over.
+- **Which tabs.** Every tab PaneFlow types a resume into, including the tab on screen at startup,
+  which is never held. This applies to Claude only, and only when the saved status is Needs you,
+  Error, Done, Working or Background. A saved Idle, or no saved status, shows the live badge at
+  once.
+- **Until when.** The outlined badge stays while Claude's live status is still the resume's `new`
+  or has no status yet. Any other live status ends it, as do a failed resume, an offered resume, a
+  changed conversation, a closed tab, or Claude exiting without acting.
+- **Across restarts** *(my call, revising what I first told Jan)*. The worker stays unchanged. A
+  rule like "a `new` never overwrites a saved status" would be wrong, because `status.sh` also
+  writes `new` when Jan interrupts Claude with Esc, and on an idle prompt after an interrupted
+  turn. A saved Working would then come back as "⚠ Stopped" after an ordinary interrupt.
+  - The app carries the status instead. When PaneFlow types a resume, it records the conversation
+    id and the status it carried in `<home>/fork/carried.json`.
+  - At the next startup, a carried status stands in for a saved Idle or a missing status of that
+    conversation.
+  - The record is dropped when the badge ends.
+  - So a resumed tab that Jan leaves alone keeps its status across several restarts in a row, and
+    an interrupt still reads as Idle.
+- **Looks and rank.** The badge looks and ranks like the other remembered badges, with the same
+  words ("Stopped" for working and background). It sends no notifications.
+- **Tooltips after the resume** *(my call)*:
+  - Needs you: "Needed you before the restart; the question was lost, so ask again"
+  - Error: "Error before the restart; resumed and waiting for your next message"
+  - Done: "Done before the restart; resumed and waiting for your next message"
+  - Working: "Was working when PaneFlow stopped; resumed, tell Claude to continue"
+  - Background: "Was running a background task when PaneFlow stopped; resumed, tell Claude to continue"
+
+**Not chosen.**
+- Option 1 left the live Idle as it is.
+- Option 3 changed `status.sh` to keep the old status on resume, which would also show a "Working"
+  that isn't running, in Zed and in the dots.
