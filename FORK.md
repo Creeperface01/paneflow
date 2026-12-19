@@ -31,10 +31,14 @@ This fork shows Jan's six Claude Code statuses as coloured badges in the PaneFlo
 | `src-app/src/app/host_agents.rs` | `projected_session` | Copies the row's dot into the session |
 | `src-app/src/app/host_agents.rs` | `mod tests`: `row_from_snapshot_reads_fork_dot`, `row_from_event_reads_fork_dot` | Fork tests |
 | `src-app/src/ai_types.rs` | `AgentSession`, field `fork_dot`, `AgentSession::new` | The session holds the dot |
+| `src-app/src/ai_types.rs` | `AgentSession`, field `fork_remembered`, `AgentSession::new` | Marks a session that stands for a conversation waiting for its tab to open; never live |
+| `src-app/src/workspace/mod.rs` | `Workspace`, field `fork_waiting`, `Workspace::build` | Holds the remembered sessions of the workspace's waiting tabs, keyed by `fork_waiting_key`; kept apart from `agent_sessions`, which upstream reaps |
+| `src-app/src/app/sidebar/meta.rs` | `tab_row_agent_summary`, `folder_row_agent_summary` | Read `fork_resume::sidebar_sessions` (live sessions, then the remembered ones whose surface runs nothing) in place of `agent_sessions.values()` |
 | `src-app/src/app/ipc_handler/surface_methods.rs` | `build_fleet_rows` | Puts the session's `fork_dot` (null without a dot) on each hooked row of `fleet.list`, which `paneflow ps --json` prints |
 | `src-app/src/app/ipc_handler/surface_methods.rs` | `mod tests`: `build_fleet_rows_puts_the_fork_dot_on_hooked_rows` | Fork test |
 | `src-app/src/app/sidebar/agents.rs` | `AgentRank::of` | A read, finished session with a dot ranks `Idle`, not `NoStatus` |
 | `src-app/src/app/sidebar/agents.rs` | `mod tests`: `a_read_session_with_a_dot_ranks_idle` | Fork test |
+| `src-app/src/app/sidebar/agents.rs` | `AgentRank::of` (second change) | A remembered session ranks by its saved dot (`fork_dot::remembered_rank`) before anything else |
 | `src-app/src/app/sidebar/mod.rs` | module list, `mod fork_dot` | Declares the fork's sidebar module |
 | `src-app/src/app/sidebar/meta.rs` | `SidebarAgentSummary`, field `fork` | Carries the winning badge (`ForkMark`) to the row's lane and status group |
 | `src-app/src/app/sidebar/meta.rs` | `sidebar_agent_summary` | Collects each session as a `fork_dot::Ranked` (dot, rank, runtime, remembered flag) and lets `fork_dot::summary` decide any row that holds a dot: everything ranks in one urgency order, the more urgent PaneFlow rank winning a tie of levels before the dot does. A winning dot is drawn even when idle (⚪, or 🟢 once seen), with state `Finished` as a placeholder that is never drawn; a winning other agent gets PaneFlow's badge for its own rank and count. A row without a dot keeps PaneFlow's own summary |

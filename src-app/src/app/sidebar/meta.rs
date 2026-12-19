@@ -158,7 +158,10 @@ pub(super) fn tab_row_agent_summary(
         return None;
     }
     sidebar_agent_summary(
-        tab_row_sessions(workspace.agent_sessions.values(), surfaces),
+        tab_row_sessions(
+            crate::app::fork_resume::sidebar_sessions(workspace),
+            surfaces,
+        ),
         workspace
             .agent_completion_notification
             .unread_results()
@@ -175,7 +178,10 @@ pub(super) fn folder_row_agent_summary(
         return None;
     }
     sidebar_agent_summary(
-        folder_row_sessions(workspace.agent_sessions.values(), expanded),
+        folder_row_sessions(
+            crate::app::fork_resume::sidebar_sessions(workspace),
+            expanded,
+        ),
         workspace
             .agent_completion_notification
             .unread_results()

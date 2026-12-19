@@ -17,6 +17,9 @@ pub(crate) enum AgentRank {
 
 impl AgentRank {
     pub(crate) fn of(session: &AgentSession, unread: bool) -> Self {
+        if session.fork_remembered {
+            return super::fork_dot::remembered_rank(session.fork_dot);
+        }
         match session.state {
             AgentState::WaitingForInput => Self::Blocked,
             AgentState::Errored => Self::Errored,

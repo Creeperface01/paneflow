@@ -55,10 +55,6 @@ impl Badge {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "remembered badges are produced once resumable sessions are wired in"
-    )]
     pub(super) fn remembered(dot: Dot) -> Self {
         Self {
             dot,
@@ -67,7 +63,13 @@ impl Badge {
     }
 
     pub(super) fn of_session(session: &AgentSession) -> Option<Self> {
-        session.fork_dot.map(Self::live)
+        session.fork_dot.map(|dot| {
+            if session.fork_remembered {
+                Self::remembered(dot)
+            } else {
+                Self::live(dot)
+            }
+        })
     }
 
     pub(super) fn stopped(self) -> bool {
@@ -134,6 +136,17 @@ pub(super) fn badge_label(badge: Badge, count: usize) -> String {
     }
 }
 
+pub(super) fn remembered_rank(dot: Option<Dot>) -> AgentRank {
+    match dot {
+        Some(Dot::Waiting) => AgentRank::Blocked,
+        Some(Dot::Error) => AgentRank::Errored,
+        Some(Dot::Done) => AgentRank::Done,
+        Some(Dot::Working | Dot::Background) => AgentRank::Working,
+        Some(Dot::New) => AgentRank::Idle,
+        None => AgentRank::NoStatus,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ranked {
     pub dot: Option<Dot>,
@@ -148,7 +161,7 @@ impl Ranked {
             dot: session.fork_dot,
             rank,
             tool: session.tool,
-            remembered: false,
+            remembered: session.fork_remembered,
         }
     }
 
@@ -238,7 +251,9 @@ fn dot_summary(
         state: shown.unwrap_or(SidebarAgentState::Finished),
         count: ranked
             .iter()
-            .filter(|(held, _)| *held == Some(badge))
+            .filter(|(held, _)| {
+                held.is_some_and(|held| held.dot == badge.dot && held.word() == badge.word())
+            })
             .count(),
         tint: None,
         fork: Some(ForkMark {
@@ -973,6 +988,162 @@ mod tests {
                 tool: TerminalAgent::ClaudeCode,
                 remembered: false
             }
+        );
+    }
+
+    fn remembered_session_of(dot: Dot, surface: u64) -> AgentSession {
+        crate::app::fork_resume::remembered_session(
+            &paneflow_config::schema::AgentSessionRef {
+                runtime: "com.anthropic.claude-code".to_string(),
+                id: format!("00000000-0000-4000-8000-{surface:012}"),
+                cwd: Some("/repo".to_string()),
+            },
+            Some(dot),
+            surface,
+        )
+        .expect("a Claude conversation is remembered")
+    }
+
+    fn empty_workspace() -> crate::workspace::Workspace {
+        crate::workspace::Workspace::empty_with_cwd_and_id(1, "paneflow", std::path::PathBuf::new())
+    }
+
+    #[test]
+    fn remembered_sessions_rank_by_their_dot() {
+        for (dot, rank) in [
+            (Some(Dot::Waiting), AgentRank::Blocked),
+            (Some(Dot::Error), AgentRank::Errored),
+            (Some(Dot::Done), AgentRank::Done),
+            (Some(Dot::Working), AgentRank::Working),
+            (Some(Dot::Background), AgentRank::Working),
+            (Some(Dot::New), AgentRank::Idle),
+            (None, AgentRank::NoStatus),
+        ] {
+            assert_eq!(remembered_rank(dot), rank, "{dot:?}");
+            let mut session = AgentSession::new(TerminalAgent::ClaudeCode, AgentState::Finished);
+            session.fork_dot = dot;
+            session.fork_remembered = true;
+            assert_eq!(AgentRank::of(&session, false), rank, "{dot:?} on a session");
+            assert_eq!(
+                AgentRank::of(&session, true),
+                rank,
+                "{dot:?} even when unread"
+            );
+        }
+    }
+
+    #[test]
+    fn a_remembered_session_yields_a_remembered_badge() {
+        let session = remembered_session_of(Dot::Working, 3);
+        assert_eq!(
+            Badge::of_session(&session),
+            Some(Badge::remembered(Dot::Working))
+        );
+        assert_eq!(
+            Ranked::of(&session, AgentRank::Working),
+            Ranked {
+                dot: Some(Dot::Working),
+                rank: AgentRank::Working,
+                tool: TerminalAgent::ClaudeCode,
+                remembered: true
+            }
+        );
+    }
+
+    #[test]
+    fn a_count_joins_live_and_remembered_badges_with_the_same_word() {
+        let remembered = |dot, rank| Ranked {
+            remembered: true,
+            ..ranked(Some(dot), rank)
+        };
+        let count_of = |sessions: &[Ranked]| {
+            summary(sessions, 0)
+                .flatten()
+                .map(|summary| (summary.count, summary.fork.map(|mark| mark.badge)))
+        };
+        assert_eq!(
+            count_of(&[
+                ranked(Some(Dot::Done), AgentRank::Done),
+                remembered(Dot::Done, AgentRank::Done)
+            ]),
+            Some((2, Some(Badge::live(Dot::Done))))
+        );
+        assert_eq!(
+            count_of(&[
+                ranked(Some(Dot::Working), AgentRank::Working),
+                remembered(Dot::Working, AgentRank::Working)
+            ]),
+            Some((1, Some(Badge::live(Dot::Working)))),
+            "Working and Stopped stay apart"
+        );
+    }
+
+    #[test]
+    fn a_tab_row_shows_the_remembered_badge_of_its_waiting_pane() {
+        let mut workspace = empty_workspace();
+        workspace.fork_waiting.insert(
+            crate::app::fork_resume::fork_waiting_key(7),
+            remembered_session_of(Dot::Done, 7),
+        );
+        assert!(workspace.agent_sessions.is_empty());
+        assert_eq!(
+            super::super::meta::tab_row_agent_summary(
+                super::super::meta::TreeStatus::Shown,
+                &workspace,
+                &std::collections::HashSet::from([7u64]),
+            ),
+            Some(SidebarAgentSummary {
+                state: SidebarAgentState::Finished,
+                count: 1,
+                tint: None,
+                fork: Some(ForkMark {
+                    badge: Badge::remembered(Dot::Done),
+                    idle: false
+                }),
+            })
+        );
+        assert_eq!(
+            super::super::meta::tab_row_agent_summary(
+                super::super::meta::TreeStatus::Shown,
+                &workspace,
+                &std::collections::HashSet::from([8u64]),
+            ),
+            None,
+            "another tab does not show it"
+        );
+    }
+
+    #[test]
+    fn a_folded_project_ranks_a_remembered_waiting_over_a_live_done() {
+        let mut workspace = empty_workspace();
+        workspace.agent_sessions.insert(
+            1,
+            agent(
+                TerminalAgent::ClaudeCode,
+                AgentState::Finished,
+                5,
+                Some(Dot::Done),
+            ),
+        );
+        workspace.fork_waiting.insert(
+            crate::app::fork_resume::fork_waiting_key(9),
+            remembered_session_of(Dot::Waiting, 9),
+        );
+        assert_eq!(
+            super::super::meta::folder_row_agent_summary(
+                super::super::meta::TreeStatus::Shown,
+                &workspace,
+                false,
+            ),
+            Some(SidebarAgentSummary {
+                state: SidebarAgentState::NeedsInput,
+                count: 1,
+                tint: None,
+                fork: Some(ForkMark {
+                    badge: Badge::remembered(Dot::Waiting),
+                    idle: false
+                }),
+            })
         );
     }
 }

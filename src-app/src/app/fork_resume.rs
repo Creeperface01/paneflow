@@ -9,10 +9,16 @@ use paneflow_config::schema::AgentSessionRef;
 use paneflow_fork::Dot;
 
 use crate::PaneFlowApp;
+use crate::agent_launcher::TerminalAgent;
+use crate::ai_types::{AgentSession, AgentState};
+use crate::app::ipc_handler::find_terminal_by_surface_id;
 use crate::terminal::TerminalView;
+use crate::terminal::view::conversation::ConversationBanner;
 use crate::workspace::Workspace;
 
 const WAITING_FILE_CAP: u64 = 1024 * 1024;
+
+pub(crate) const FORK_WAITING_KEY_BAND: u32 = 0x4000_0000;
 
 #[derive(Default)]
 struct WriteOrder {
@@ -48,6 +54,7 @@ pub(crate) struct ForkResume {
     parked: HashMap<u64, AgentSessionRef>,
     path: Option<PathBuf>,
     last_dots: HashMap<String, Dot>,
+    remembered: HashMap<u64, AgentSessionRef>,
     order: Arc<WriteOrder>,
 }
 
@@ -124,7 +131,6 @@ impl ForkResume {
         live && recorded.is_some_and(|recorded| self.resumed(recorded))
     }
 
-    #[allow(dead_code, reason = "remembered badges read the startup dots")]
     pub(crate) fn last_dot(&self, id: &str) -> Option<Dot> {
         self.last_dots.get(id).copied()
     }
@@ -138,6 +144,115 @@ impl ForkResume {
             order: Arc::clone(&self.order),
         })
     }
+}
+
+pub(crate) fn fork_waiting_key(surface_id: u64) -> u32 {
+    FORK_WAITING_KEY_BAND | (surface_id as u32 & !FORK_WAITING_KEY_BAND)
+}
+
+pub(crate) fn remembered_session(
+    recorded: &AgentSessionRef,
+    dot: Option<Dot>,
+    surface_id: u64,
+) -> Option<AgentSession> {
+    (TerminalAgent::from_runtime_id(&recorded.runtime) == Some(TerminalAgent::ClaudeCode)).then(
+        || {
+            let mut session = AgentSession::new(TerminalAgent::ClaudeCode, AgentState::Finished);
+            session.surface_id = Some(surface_id);
+            session.fork_dot = Some(dot.unwrap_or(Dot::New));
+            session.fork_remembered = true;
+            session
+        },
+    )
+}
+
+pub(crate) fn sidebar_sessions(ws: &Workspace) -> impl Iterator<Item = &AgentSession> {
+    ws.agent_sessions
+        .values()
+        .chain(ws.fork_waiting.values().filter(move |remembered| {
+            !ws.agent_sessions
+                .values()
+                .any(|live| live.surface_id == remembered.surface_id)
+        }))
+}
+
+pub(crate) fn remember_parked(workspaces: &mut [Workspace], surface: u64, cx: &mut App) -> bool {
+    let Some((recorded, dot)) = cx.try_global::<ForkResume>().and_then(|resume| {
+        let recorded = resume.parked.get(&surface)?;
+        Some((recorded.clone(), resume.last_dot(&recorded.id)))
+    }) else {
+        return false;
+    };
+    let Some(session) = remembered_session(&recorded, dot, surface) else {
+        return false;
+    };
+    let Some(workspace) = workspaces.iter_mut().find(|workspace| {
+        find_terminal_by_surface_id(std::slice::from_ref(*workspace), surface, cx).is_some()
+    }) else {
+        return false;
+    };
+    workspace
+        .fork_waiting
+        .insert(fork_waiting_key(surface), session);
+    cx.global_mut::<ForkResume>()
+        .remembered
+        .insert(surface, recorded);
+    true
+}
+
+fn remembered_stands(
+    workspace: &Workspace,
+    live: &HashSet<u64>,
+    surface: u64,
+    recorded: &HashMap<u64, AgentSessionRef>,
+    cx: &App,
+) -> bool {
+    if live.contains(&surface) {
+        return false;
+    }
+    let Some(terminal) = find_terminal_by_surface_id(std::slice::from_ref(workspace), surface, cx)
+    else {
+        return false;
+    };
+    let view = terminal.read(cx);
+    !matches!(
+        view.conversation_banner(),
+        Some(ConversationBanner::ResumeFailed { .. } | ConversationBanner::FolderMissing { .. })
+    ) && recorded
+        .get(&surface)
+        .is_some_and(|recorded| view.agent_session() == Some(recorded))
+}
+
+pub(crate) fn forget_ended(
+    workspaces: &mut [Workspace],
+    recorded: &HashMap<u64, AgentSessionRef>,
+    cx: &App,
+) -> Vec<u64> {
+    let mut ended = Vec::new();
+    for workspace in workspaces {
+        if workspace.fork_waiting.is_empty() {
+            continue;
+        }
+        let live: HashSet<u64> = workspace
+            .agent_sessions
+            .values()
+            .filter_map(|session| session.surface_id)
+            .collect();
+        let over: Vec<(u32, u64)> = workspace
+            .fork_waiting
+            .iter()
+            .filter_map(|(key, session)| {
+                let surface = session.surface_id?;
+                (!remembered_stands(workspace, &live, surface, recorded, cx))
+                    .then_some((*key, surface))
+            })
+            .collect();
+        for (key, surface) in over {
+            workspace.fork_waiting.remove(&key);
+            ended.push(surface);
+        }
+    }
+    ended
 }
 
 pub(crate) fn waiting_path_in(home: &Path) -> PathBuf {
@@ -312,13 +427,32 @@ impl PaneFlowApp {
         terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> bool {
-        hold_conversation(
+        let held = hold_conversation(
             &self.workspaces,
             self.shown_workspace_idx(),
             surface,
             terminal,
             cx,
-        )
+        );
+        if held && remember_parked(&mut self.workspaces, surface, cx) {
+            cx.notify();
+        }
+        held
+    }
+
+    fn fork_forget_ended(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(resume) = cx.try_global::<ForkResume>() else {
+            return false;
+        };
+        let ended = forget_ended(&mut self.workspaces, &resume.remembered, cx);
+        if ended.is_empty() {
+            return false;
+        }
+        let resume = cx.global_mut::<ForkResume>();
+        for surface in &ended {
+            resume.remembered.remove(surface);
+        }
+        true
     }
 
     pub(crate) fn fork_conversation_resumed(
@@ -338,6 +472,19 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn fork_release_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = cx.try_global::<ForkResume>() else {
+            return;
+        };
+        let remembering = self
+            .workspaces
+            .iter()
+            .any(|workspace| !workspace.fork_waiting.is_empty());
+        if resume.parked.is_empty() && !remembering {
+            return;
+        }
+        if remembering && self.fork_forget_ended(cx) {
+            cx.notify();
+        }
         let Some(resume) = cx.try_global::<ForkResume>() else {
             return;
         };
@@ -916,5 +1063,195 @@ mod tests {
             let resume = cx.global::<ForkResume>();
             assert!(resume.waiting.is_empty() && resume.parked.is_empty());
         });
+    }
+
+    #[test]
+    fn a_remembered_session_exists_only_for_claude_and_falls_back_to_idle() {
+        let remembered = remembered_session(&claude(FIRST_ID), Some(Dot::Done), 7)
+            .expect("a Claude conversation is remembered");
+        assert_eq!(
+            remembered.tool,
+            crate::agent_launcher::TerminalAgent::ClaudeCode
+        );
+        assert_eq!(remembered.state, crate::ai_types::AgentState::Finished);
+        assert_eq!(remembered.surface_id, Some(7));
+        assert_eq!(remembered.fork_dot, Some(Dot::Done));
+        assert!(remembered.fork_remembered);
+        assert_eq!(
+            remembered_session(&claude(FIRST_ID), None, 7).and_then(|session| session.fork_dot),
+            Some(Dot::New),
+            "a conversation with no saved dot shows Idle"
+        );
+        let codex = AgentSessionRef {
+            runtime: "com.openai.codex".to_string(),
+            id: FIRST_ID.to_string(),
+            cwd: Some("/repo".to_string()),
+        };
+        for other in [codex, fx("/repo")] {
+            assert!(remembered_session(&other, Some(Dot::Done), 7).is_none());
+        }
+        assert_eq!(
+            fork_waiting_key(7) & FORK_WAITING_KEY_BAND,
+            FORK_WAITING_KEY_BAND
+        );
+        assert_ne!(fork_waiting_key(7), fork_waiting_key(8));
+    }
+
+    fn empty_workspace() -> Workspace {
+        Workspace::empty_with_cwd_and_id(1, "first", PathBuf::new())
+    }
+
+    #[test]
+    fn a_live_session_on_the_same_surface_hides_the_remembered_one() {
+        let mut workspace = empty_workspace();
+        for surface in [7, 8] {
+            workspace.fork_waiting.insert(
+                fork_waiting_key(surface),
+                remembered_session(&claude(FIRST_ID), Some(Dot::Done), surface).expect("claude"),
+            );
+        }
+        let surfaces = |workspace: &Workspace| {
+            let mut surfaces: Vec<_> = sidebar_sessions(workspace)
+                .map(|session| (session.surface_id, session.fork_remembered))
+                .collect();
+            surfaces.sort();
+            surfaces
+        };
+        assert_eq!(surfaces(&workspace), vec![(Some(7), true), (Some(8), true)]);
+        let mut live = crate::ai_types::AgentSession::new(
+            crate::agent_launcher::TerminalAgent::ClaudeCode,
+            crate::ai_types::AgentState::Thinking,
+        );
+        live.surface_id = Some(7);
+        workspace.agent_sessions.insert(1, live);
+        assert_eq!(
+            surfaces(&workspace),
+            vec![(Some(7), false), (Some(8), true)],
+            "the live session comes first and hides the remembered one of its surface"
+        );
+    }
+
+    #[gpui::test]
+    fn parking_puts_the_session_in_fork_waiting_never_in_agent_sessions(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let home = tempfile::tempdir().expect("home");
+        let dots = paneflow_fork::LastDots::new();
+        dots.note(FIRST_ID, Dot::Done, 1);
+        paneflow_fork::write_last_dots(&paneflow_fork::last_dots_path_in(home.path()), &dots)
+            .expect("last-dots.json");
+        cx.update(|_, cx| cx.set_global(ForkResume::load(Some(home.path()))));
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (shown, shown_twin, hidden, hidden_twin) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        for view in [&hidden, &hidden_twin] {
+            view.update(cx, |view, _| {
+                view.restore_agent_session(Some(claude(FIRST_ID)), true);
+            });
+        }
+        let mut workspaces = two_tab_workspace([&shown, &shown_twin], [&hidden, &hidden_twin], cx);
+        let surface = hidden.entity_id().as_u64();
+        let held = cx.update(|_, cx| hold_conversation(&workspaces, Some(0), surface, &hidden, cx));
+        assert!(held);
+        cx.update(|_, cx| remember_parked(&mut workspaces, surface, cx));
+        let workspace = &workspaces[0];
+        assert!(workspace.agent_sessions.is_empty());
+        assert_eq!(workspace.fork_waiting.len(), 1);
+        let remembered = workspace
+            .fork_waiting
+            .get(&fork_waiting_key(surface))
+            .expect("the parked surface is remembered");
+        assert!(remembered.fork_remembered);
+        assert_eq!(remembered.fork_dot, Some(Dot::Done));
+        assert_eq!(remembered.surface_id, Some(surface));
+        let unparked = shown.entity_id().as_u64();
+        cx.update(|_, cx| remember_parked(&mut workspaces, unparked, cx));
+        assert_eq!(workspaces[0].fork_waiting.len(), 1, "only a parked surface");
+    }
+
+    fn remembered_on(workspace: &mut Workspace, surface: u64, dot: Dot) {
+        workspace.fork_waiting.insert(
+            fork_waiting_key(surface),
+            remembered_session(&claude(FIRST_ID), Some(dot), surface).expect("claude"),
+        );
+    }
+
+    #[gpui::test]
+    fn a_remembered_entry_outlives_the_typed_resume_until_claude_runs(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (shown, shown_twin, hidden, hidden_twin) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        hidden.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        let mut workspaces = two_tab_workspace([&shown, &shown_twin], [&hidden, &hidden_twin], cx);
+        let surface = hidden.entity_id().as_u64();
+        remembered_on(&mut workspaces[0], surface, Dot::Done);
+        let recorded = HashMap::from([(surface, claude(FIRST_ID))]);
+        let ended = |workspaces: &mut Vec<Workspace>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| forget_ended(workspaces, &recorded, cx))
+        };
+
+        let mut resume = ForkResume::load(None);
+        resume.park(surface, claude(FIRST_ID));
+        assert_eq!(resume.take_shown(|_| true), vec![surface]);
+        assert!(resume.resumed(&claude(FIRST_ID)));
+        assert!(ended(&mut workspaces, cx).is_empty());
+        assert_eq!(sidebar_sessions(&workspaces[0]).count(), 1);
+
+        let mut live = crate::ai_types::AgentSession::new(
+            crate::agent_launcher::TerminalAgent::ClaudeCode,
+            crate::ai_types::AgentState::Thinking,
+        );
+        live.surface_id = Some(surface);
+        workspaces[0].agent_sessions.insert(1, live);
+        assert!(sidebar_sessions(&workspaces[0]).all(|session| !session.fork_remembered));
+        assert_eq!(ended(&mut workspaces, cx), vec![surface]);
+        assert!(workspaces[0].fork_waiting.is_empty());
+        assert_eq!(sidebar_sessions(&workspaces[0]).count(), 1);
+    }
+
+    #[gpui::test]
+    fn a_remembered_entry_ends_with_its_surface_or_its_conversation(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (shown, shown_twin, hidden, hidden_twin) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        hidden.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(SECOND_ID)), true);
+        });
+        let mut workspaces = two_tab_workspace([&shown, &shown_twin], [&hidden, &hidden_twin], cx);
+        let (changed, untouched) = (
+            hidden.entity_id().as_u64(),
+            hidden_twin.entity_id().as_u64(),
+        );
+        for surface in [changed, untouched, u64::MAX] {
+            remembered_on(&mut workspaces[0], surface, Dot::Waiting);
+        }
+        let recorded = HashMap::from([
+            (changed, claude(FIRST_ID)),
+            (untouched, claude(FIRST_ID)),
+            (u64::MAX, claude(FIRST_ID)),
+        ]);
+        hidden_twin.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        let mut ended = cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx));
+        ended.sort_unstable();
+        let mut expected = vec![changed, u64::MAX];
+        expected.sort_unstable();
+        assert_eq!(ended, expected, "a changed conversation and a gone surface");
+        assert!(
+            workspaces[0]
+                .fork_waiting
+                .contains_key(&fork_waiting_key(untouched))
+        );
     }
 }
