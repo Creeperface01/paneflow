@@ -379,6 +379,12 @@ impl TerminalView {
 
     pub(super) fn conversation_host_attached(&mut self, cx: &mut Context<Self>) {
         match self.conversation.restore {
+            Some(RestorePhase::AwaitingHost { duplicate_of: None })
+                if crate::app::fork_resume::is_waiting(self.agent_session(), cx) =>
+            {
+                self.conversation.restore = Some(RestorePhase::Settling);
+                self.spawn_resume_settle(cx);
+            }
             Some(RestorePhase::AwaitingHost { .. }) => self.conversation.restore = None,
             Some(RestorePhase::AwaitingFreshShell) => {
                 self.check_recorded_cwd(Self::fresh_shell_checked, cx);
@@ -1493,6 +1499,80 @@ mod tests {
                 Some(&ConversationBanner::OfferResume)
             );
             assert!(view.terminal.queued_raw_input_for_test().is_empty());
+        });
+    }
+
+    fn fork_waiting_on(
+        waiting: &[AgentSessionRef],
+        cx: &mut gpui::TestAppContext,
+    ) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("home");
+        paneflow_home::write_atomically(
+            &crate::app::fork_resume::waiting_path_in(home.path()),
+            crate::app::fork_resume::encode_waiting(waiting).as_bytes(),
+        )
+        .expect("waiting.json");
+        let resume = crate::app::fork_resume::ForkResume::load(Some(home.path()));
+        cx.update(|cx| cx.set_global(resume));
+        home
+    }
+
+    #[gpui::test]
+    fn a_reattached_pane_whose_conversation_waits_still_resumes(cx: &mut gpui::TestAppContext) {
+        let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
+        let without_global = view(cx);
+        without_global.update(cx, |view, cx| {
+            view.restore_agent_session(waiting.clone(), true);
+            view.conversation_host_attached(cx);
+            assert!(
+                !view.conversation_restore_pending(),
+                "without the fork's list a kept session is assumed to run"
+            );
+        });
+
+        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        let reattached = view(cx);
+        let elsewhere = view(cx);
+        reattached.update(cx, |view, cx| {
+            view.restore_agent_session(waiting.clone(), true);
+            view.conversation_host_attached(cx);
+            assert!(view.conversation_restore_pending());
+            assert!(
+                !view.conversation_restore_ready(),
+                "the kept shell settles before the resume"
+            );
+        });
+        elsewhere.update(cx, |view, cx| {
+            view.restore_agent_session(recorded(CLAUDE, CLAUDE_CLEAR_ID), true);
+            view.conversation_host_attached(cx);
+            assert!(!view.conversation_restore_pending());
+        });
+    }
+
+    #[gpui::test]
+    fn a_disabled_restore_never_rearms_on_reattach(cx: &mut gpui::TestAppContext) {
+        let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
+        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        let view = view(cx);
+        view.update(cx, |view, cx| {
+            view.restore_agent_session(waiting.clone(), false);
+            view.conversation_host_attached(cx);
+            assert!(!view.conversation_restore_pending());
+        });
+    }
+
+    #[gpui::test]
+    fn a_reattached_duplicate_of_a_waiting_conversation_never_rearms(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
+        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        let view = view(cx);
+        view.update(cx, |view, cx| {
+            view.restore_agent_session(waiting.clone(), true);
+            view.mark_conversation_duplicate("pane 1 of main".to_string(), cx);
+            view.conversation_host_attached(cx);
+            assert!(!view.conversation_restore_pending());
         });
     }
 }

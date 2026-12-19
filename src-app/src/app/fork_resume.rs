@@ -1,0 +1,545 @@
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use gpui::{App, AppContext as _, Context, Entity, Global};
+use paneflow_config::schema::AgentSessionRef;
+use paneflow_fork::Dot;
+
+use crate::PaneFlowApp;
+use crate::terminal::TerminalView;
+use crate::workspace::Workspace;
+
+const WAITING_FILE_CAP: u64 = 1024 * 1024;
+
+#[derive(Default)]
+struct WriteOrder {
+    issued: AtomicU64,
+    writing: Mutex<()>,
+}
+
+pub(crate) struct WaitingSnapshot {
+    path: PathBuf,
+    text: String,
+    generation: u64,
+    order: Arc<WriteOrder>,
+}
+
+impl WaitingSnapshot {
+    pub(crate) fn write(&self) -> io::Result<bool> {
+        let _writing = self
+            .order
+            .writing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.order.issued.load(Ordering::SeqCst) != self.generation {
+            return Ok(false);
+        }
+        paneflow_home::write_atomically(&self.path, self.text.as_bytes())?;
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ForkResume {
+    waiting: Vec<AgentSessionRef>,
+    parked: HashMap<u64, AgentSessionRef>,
+    path: Option<PathBuf>,
+    last_dots: HashMap<String, Dot>,
+    order: Arc<WriteOrder>,
+}
+
+impl Global for ForkResume {}
+
+impl ForkResume {
+    pub(crate) fn load(home: Option<&Path>) -> Self {
+        let Some(home) = home else {
+            return Self::default();
+        };
+        let path = waiting_path_in(home);
+        Self {
+            waiting: read_waiting(&path),
+            last_dots: paneflow_fork::read_last_dots(&paneflow_fork::last_dots_path_in(home)),
+            path: Some(path),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn is_waiting(&self, recorded: &AgentSessionRef) -> bool {
+        self.waiting.contains(recorded)
+    }
+
+    pub(crate) fn park(&mut self, surface: u64, recorded: AgentSessionRef) -> bool {
+        let new = !self.waiting.contains(&recorded);
+        if new {
+            self.waiting.push(recorded.clone());
+        }
+        self.parked.insert(surface, recorded);
+        new
+    }
+
+    pub(crate) fn take_shown(&mut self, shown: impl Fn(u64) -> bool) -> Vec<u64> {
+        let mut released: Vec<u64> = self
+            .parked
+            .extract_if(|surface, _| shown(*surface))
+            .map(|(surface, _)| surface)
+            .collect();
+        released.sort_unstable();
+        released
+    }
+
+    pub(crate) fn resumed(&mut self, recorded: &AgentSessionRef) -> bool {
+        let before = self.waiting.len();
+        self.waiting.retain(|waiting| waiting != recorded);
+        self.waiting.len() != before
+    }
+
+    pub(crate) fn drop_gone(&mut self, alive: impl Fn(u64) -> bool) -> bool {
+        let gone: Vec<AgentSessionRef> = self
+            .parked
+            .extract_if(|surface, _| !alive(*surface))
+            .map(|(_, recorded)| recorded)
+            .collect();
+        let before = self.waiting.len();
+        let parked = &self.parked;
+        self.waiting.retain(|waiting| {
+            !gone.contains(waiting) || parked.values().any(|kept| kept == waiting)
+        });
+        self.waiting.len() != before
+    }
+
+    pub(crate) fn retain_recorded(&mut self, recorded: &[AgentSessionRef]) -> bool {
+        let before = self.waiting.len();
+        self.waiting.retain(|waiting| recorded.contains(waiting));
+        self.waiting.len() != before
+    }
+
+    #[allow(dead_code, reason = "remembered badges read the startup dots")]
+    pub(crate) fn last_dot(&self, id: &str) -> Option<Dot> {
+        self.last_dots.get(id).copied()
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<WaitingSnapshot> {
+        let path = self.path.clone()?;
+        Some(WaitingSnapshot {
+            path,
+            text: encode_waiting(&self.waiting),
+            generation: self.order.issued.fetch_add(1, Ordering::SeqCst) + 1,
+            order: Arc::clone(&self.order),
+        })
+    }
+}
+
+pub(crate) fn waiting_path_in(home: &Path) -> PathBuf {
+    home.join("fork").join("waiting.json")
+}
+
+pub(crate) fn read_waiting(path: &Path) -> Vec<AgentSessionRef> {
+    let text = match paneflow_home::read_regular_string_capped(path, WAITING_FILE_CAP) {
+        Ok(text) => text,
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                log::warn!("paneflow-fork: cannot read {}: {error}", path.display());
+            }
+            return Vec::new();
+        }
+    };
+    serde_json::from_str(&text).unwrap_or_else(|error| {
+        log::warn!("paneflow-fork: ignoring {}: {error}", path.display());
+        Vec::new()
+    })
+}
+
+pub(crate) fn encode_waiting(waiting: &[AgentSessionRef]) -> String {
+    serde_json::to_string_pretty(waiting).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub(crate) fn is_waiting(recorded: Option<&AgentSessionRef>, cx: &App) -> bool {
+    recorded.is_some_and(|recorded| {
+        cx.try_global::<ForkResume>()
+            .is_some_and(|resume| resume.is_waiting(recorded))
+    })
+}
+
+fn visit_surfaces(
+    workspaces: &[Workspace],
+    shown: Option<usize>,
+    cx: &App,
+    mut visit: impl FnMut(u64, bool),
+) {
+    for (ws_idx, ws) in workspaces.iter().enumerate() {
+        let active_tab = ws.active_tab_idx();
+        for (tab_idx, tab) in ws.tabs().iter().enumerate() {
+            let tab_shown = shown == Some(ws_idx) && tab_idx == active_tab;
+            for pane_entity in tab.collect_panes() {
+                let pane = pane_entity.read(cx);
+                let pane_shown = pane.detached.is_some()
+                    || (tab_shown
+                        && tab
+                            .root
+                            .as_ref()
+                            .is_some_and(|root| root.contains_leaf(&pane_entity)));
+                for terminal in pane.terminals() {
+                    visit(terminal.entity_id().as_u64(), pane_shown);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn tab_is_shown(
+    workspaces: &[Workspace],
+    shown: Option<usize>,
+    surface: u64,
+    cx: &App,
+) -> bool {
+    let mut is_shown = false;
+    visit_surfaces(workspaces, shown, cx, |visited, pane_shown| {
+        is_shown |= visited == surface && pane_shown;
+    });
+    is_shown
+}
+
+fn persist_waiting(cx: &mut App) {
+    let Some(snapshot) = cx.try_global::<ForkResume>().and_then(ForkResume::snapshot) else {
+        return;
+    };
+    cx.background_spawn(smol::unblock(move || {
+        if let Err(error) = snapshot.write() {
+            log::warn!(
+                "paneflow-fork: cannot save {}: {error}",
+                snapshot.path.display()
+            );
+        }
+    }))
+    .detach();
+}
+
+impl PaneFlowApp {
+    pub(crate) fn fork_hold_conversation(
+        &mut self,
+        surface: u64,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !cx.has_global::<ForkResume>()
+            || tab_is_shown(&self.workspaces, self.shown_workspace_idx(), surface, cx)
+        {
+            return false;
+        }
+        let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
+            return false;
+        };
+        if cx.global_mut::<ForkResume>().park(surface, recorded) {
+            persist_waiting(cx);
+        }
+        true
+    }
+
+    pub(crate) fn fork_conversation_resumed(
+        &mut self,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
+            return;
+        };
+        if is_waiting(Some(&recorded), cx) && cx.global_mut::<ForkResume>().resumed(&recorded) {
+            persist_waiting(cx);
+        }
+    }
+
+    pub(crate) fn fork_release_shown(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = cx.try_global::<ForkResume>() else {
+            return;
+        };
+        if resume.parked.is_empty() {
+            return;
+        }
+        let mut alive = HashSet::new();
+        let mut visible = HashSet::new();
+        visit_surfaces(
+            &self.workspaces,
+            self.shown_workspace_idx(),
+            cx,
+            |surface, shown| {
+                if resume.parked.contains_key(&surface) {
+                    alive.insert(surface);
+                    if shown {
+                        visible.insert(surface);
+                    }
+                }
+            },
+        );
+        if alive.len() == resume.parked.len() && visible.is_empty() {
+            return;
+        }
+        let resume = cx.global_mut::<ForkResume>();
+        let dropped = resume.drop_gone(|surface| alive.contains(&surface));
+        let released = resume.take_shown(|surface| visible.contains(&surface));
+        if dropped {
+            persist_waiting(cx);
+        }
+        if released.is_empty() {
+            return;
+        }
+        for surface in released {
+            self.conversation_restore.enqueue(surface);
+        }
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |app, cx| app.drain_conversation_restore(cx));
+        });
+    }
+
+    pub(crate) fn fork_prune_waiting(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<ForkResume>() {
+            return;
+        }
+        let mut recorded = Vec::new();
+        for workspace in &self.workspaces {
+            for pane in workspace.collect_panes() {
+                for terminal in pane.read(cx).terminals() {
+                    let view = terminal.read(cx);
+                    if view.conversation_restore_pending()
+                        && let Some(conversation) = view.agent_session()
+                    {
+                        recorded.push(conversation.clone());
+                    }
+                }
+            }
+        }
+        if cx.global_mut::<ForkResume>().retain_recorded(&recorded) {
+            persist_waiting(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, VisualTestContext};
+
+    use super::*;
+    use crate::app::detached_panes::DetachedPanePlacement;
+    use crate::layout::LayoutTree;
+    use crate::pane::{Pane, PaneSurface};
+    use crate::workspace::Tab;
+
+    const FIRST_ID: &str = "3922faec-860a-47b1-8f2d-e6b9488c467c";
+    const SECOND_ID: &str = "8b0c4f6e-2d1a-4f3b-9c7e-5a6d7e8f9a0b";
+    const THIRD_ID: &str = "5d1e9a2b-7c4f-4e8a-b3d6-0f1a2b3c4d5e";
+
+    fn claude(id: &str) -> AgentSessionRef {
+        AgentSessionRef {
+            runtime: "com.anthropic.claude-code".to_string(),
+            id: id.to_string(),
+            cwd: Some("/repo".to_string()),
+        }
+    }
+
+    fn fx(cwd: &str) -> AgentSessionRef {
+        AgentSessionRef {
+            runtime: "sh.fx.cli".to_string(),
+            id: String::new(),
+            cwd: Some(cwd.to_string()),
+        }
+    }
+
+    fn home_waiting_on(waiting: &[AgentSessionRef]) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("home");
+        paneflow_home::write_atomically(
+            &waiting_path_in(home.path()),
+            encode_waiting(waiting).as_bytes(),
+        )
+        .expect("waiting.json");
+        home
+    }
+
+    #[test]
+    fn waiting_file_round_trips() {
+        let waiting = vec![claude(FIRST_ID), fx("/repo")];
+        let home = home_waiting_on(&waiting);
+        let path = waiting_path_in(home.path());
+        assert_eq!(path, home.path().join("fork").join("waiting.json"));
+        assert_eq!(read_waiting(&path), waiting);
+
+        let dots = paneflow_fork::LastDots::new();
+        dots.note(FIRST_ID, Dot::Waiting, 1);
+        paneflow_fork::write_last_dots(&paneflow_fork::last_dots_path_in(home.path()), &dots)
+            .expect("last-dots.json");
+        let resume = ForkResume::load(Some(home.path()));
+        assert!(resume.is_waiting(&waiting[0]));
+        assert!(resume.is_waiting(&waiting[1]));
+        assert!(!resume.is_waiting(&claude(SECOND_ID)));
+        assert_eq!(resume.last_dot(FIRST_ID), Some(Dot::Waiting));
+        assert_eq!(resume.last_dot(SECOND_ID), None);
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_waiting_file_reads_as_empty() {
+        let home = tempfile::tempdir().expect("home");
+        let path = waiting_path_in(home.path());
+        assert!(read_waiting(&path).is_empty());
+        std::fs::create_dir_all(path.parent().expect("fork dir")).expect("fork dir");
+        for corrupt in [
+            "",
+            "not json",
+            r#"{"runtime":"com.anthropic.claude-code","id":"a"}"#,
+            r#"[{"id":"a"}]"#,
+        ] {
+            std::fs::write(&path, corrupt).expect("corrupt file");
+            assert!(read_waiting(&path).is_empty(), "{corrupt:?}");
+        }
+        assert!(!ForkResume::load(Some(home.path())).is_waiting(&claude("a")));
+        assert!(
+            ForkResume::load(None).snapshot().is_none(),
+            "no home, no file"
+        );
+    }
+
+    #[test]
+    fn parking_records_the_conversation_once() {
+        let mut resume = ForkResume::load(None);
+        let first = claude(FIRST_ID);
+        assert!(resume.park(1, first.clone()));
+        assert!(!resume.park(1, first.clone()));
+        assert!(
+            !resume.park(2, first.clone()),
+            "a second pane of the same conversation adds nothing to the file"
+        );
+        assert!(resume.is_waiting(&first));
+        assert_eq!(resume.waiting, vec![first]);
+    }
+
+    #[test]
+    fn a_shown_surface_is_released_but_stays_waiting_until_resumed() {
+        let mut resume = ForkResume::load(None);
+        let (first, second, third) = (claude(FIRST_ID), claude(SECOND_ID), claude(THIRD_ID));
+        resume.park(3, third.clone());
+        resume.park(1, first.clone());
+        resume.park(2, second.clone());
+        assert_eq!(resume.take_shown(|surface| surface != 2), vec![1, 3]);
+        assert!(resume.take_shown(|surface| surface != 2).is_empty());
+        assert!(resume.is_waiting(&first));
+        assert!(resume.is_waiting(&third));
+        assert_eq!(resume.take_shown(|_| true), vec![2]);
+        assert!(resume.resumed(&first));
+        assert!(!resume.is_waiting(&first));
+        assert!(resume.is_waiting(&second));
+    }
+
+    #[test]
+    fn resuming_forgets_the_conversation() {
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        let home = home_waiting_on(&[first.clone(), second.clone()]);
+        let mut resume = ForkResume::load(Some(home.path()));
+        assert!(resume.resumed(&first));
+        assert!(!resume.resumed(&first));
+        assert!(!resume.is_waiting(&first));
+        let snapshot = resume.snapshot().expect("a home has a file");
+        assert!(snapshot.write().expect("write"));
+        assert_eq!(read_waiting(&waiting_path_in(home.path())), vec![second]);
+    }
+
+    #[test]
+    fn a_surface_that_is_gone_drops_its_conversation() {
+        let mut resume = ForkResume::load(None);
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        resume.park(1, first.clone());
+        resume.park(2, second.clone());
+        resume.park(3, second.clone());
+        assert!(resume.drop_gone(|surface| surface != 1));
+        assert!(!resume.is_waiting(&first));
+        assert!(
+            !resume.drop_gone(|surface| surface != 2),
+            "surface 3 still waits on the same conversation"
+        );
+        assert!(resume.is_waiting(&second));
+        assert!(resume.drop_gone(|_| false));
+        assert!(!resume.is_waiting(&second));
+        assert!(resume.take_shown(|_| true).is_empty());
+    }
+
+    #[test]
+    fn startup_keeps_only_conversations_a_restored_pane_still_records() {
+        let (first, second, third) = (claude(FIRST_ID), claude(SECOND_ID), fx("/repo"));
+        let home = home_waiting_on(&[first.clone(), second.clone(), third.clone()]);
+        let mut resume = ForkResume::load(Some(home.path()));
+        assert!(resume.retain_recorded(&[second.clone(), claude(THIRD_ID)]));
+        assert_eq!(resume.waiting, vec![second.clone()]);
+        assert!(!resume.retain_recorded(std::slice::from_ref(&second)));
+        assert!(!resume.is_waiting(&first));
+        assert!(!resume.is_waiting(&third));
+    }
+
+    #[test]
+    fn an_older_snapshot_never_overwrites_a_newer_one() {
+        let home = tempfile::tempdir().expect("home");
+        let mut resume = ForkResume::load(Some(home.path()));
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        resume.park(1, first.clone());
+        let older = resume.snapshot().expect("older");
+        resume.park(2, second.clone());
+        let newer = resume.snapshot().expect("newer");
+        assert!(newer.write().expect("newer write"));
+        assert!(!older.write().expect("older write"));
+        assert_eq!(
+            read_waiting(&waiting_path_in(home.path())),
+            vec![first, second]
+        );
+    }
+
+    #[gpui::test]
+    fn tab_is_shown_follows_the_active_tab_of_the_shown_workspace(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (front, behind, other_tab, other_workspace) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        let stacked = cx.new(|cx| Pane::new(behind.clone(), 1, cx));
+        stacked.update(cx, |pane, cx| {
+            pane.push_surface(PaneSurface::Terminal(front.clone()), cx);
+        });
+        let second_tab_pane = cx.new(|cx| Pane::new(other_tab.clone(), 1, cx));
+        let second_workspace_pane = cx.new(|cx| Pane::new(other_workspace.clone(), 2, cx));
+        let mut first = Workspace::with_id(1, "first", stacked.clone());
+        assert!(first.open_tab(Tab::new("second", Some(LayoutTree::Leaf(second_tab_pane)))));
+        first.set_active_tab(0);
+        let mut workspaces = vec![
+            first,
+            Workspace::with_id(2, "second", second_workspace_pane.clone()),
+        ];
+        let surfaces =
+            [&front, &behind, &other_tab, &other_workspace].map(|view| view.entity_id().as_u64());
+        let shown = |workspaces: &[Workspace], idx: Option<usize>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| surfaces.map(|surface| tab_is_shown(workspaces, idx, surface, cx)))
+        };
+
+        assert_eq!(
+            shown(&workspaces, Some(0), cx),
+            [true, true, false, false],
+            "both stacked surfaces of the shown tab count as shown"
+        );
+        assert_eq!(shown(&workspaces, Some(1), cx), [false, false, false, true]);
+        assert_eq!(shown(&workspaces, None, cx), [false; 4]);
+
+        workspaces[0].set_active_tab(1);
+        assert_eq!(shown(&workspaces, Some(0), cx), [false, false, true, false]);
+
+        let window = cx.update(|window, _| window.window_handle());
+        second_workspace_pane.update(cx, |pane, _| {
+            pane.detached = Some(DetachedPanePlacement {
+                window,
+                bounds: Bounds::default(),
+            });
+        });
+        assert_eq!(
+            shown(&workspaces, Some(0), cx),
+            [false, false, true, true],
+            "a detached pane counts as shown"
+        );
+        assert!(!cx.update(|_, cx| tab_is_shown(&workspaces, Some(0), u64::MAX, cx)));
+    }
+}

@@ -70,6 +70,9 @@ impl PaneFlowApp {
         let cached_config = paneflow_config::loader::load_config();
         crate::config_snapshot::publish(&cached_config, cx);
         crate::terminal::element::apply_font_config(&cached_config);
+        cx.set_global(crate::app::fork_resume::ForkResume::load(
+            paneflow_home::paneflow_home().as_deref(),
+        ));
         let (saved_session, session_corruption) = Self::load_session();
         let session_restore_failed = session_corruption.is_some();
         crate::startup_trace::mark("session_loaded");
@@ -149,8 +152,11 @@ impl PaneFlowApp {
         Self::schedule_release_toast(cx);
         Self::follow_keyboard_layout(cx);
 
-        cx.observe_self(|this, cx| this.sync_terminal_visibility(cx))
-            .detach();
+        cx.observe_self(|this, cx| {
+            this.sync_terminal_visibility(cx);
+            this.fork_release_shown(cx);
+        })
+        .detach();
 
         let agents_filter_input =
             cx.new(|cx| crate::widgets::text_input::TextInput::new("", "Search threads", cx));
@@ -529,6 +535,7 @@ impl PaneFlowApp {
             let restored_terminals = app.attached_terminals(cx);
             app.track_resume_batch(restored_terminals, cx);
             app.plan_conversation_restore(cx);
+            app.fork_prune_waiting(cx);
         }
 
         app.restore_dock_sessions(cx);

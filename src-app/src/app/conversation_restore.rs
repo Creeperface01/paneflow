@@ -262,6 +262,11 @@ impl PaneFlowApp {
                         self.conversation_restore.pop(None);
                         continue;
                     };
+                    if self.fork_hold_conversation(terminal.entity_id().as_u64(), &terminal, cx) {
+                        self.conversation_restore.pop(None);
+                        continue;
+                    }
+                    self.fork_conversation_resumed(&terminal, cx);
                     match self.live_conversation_owner(&terminal, cx) {
                         Some(location) => {
                             self.conversation_restore.pop(None);
