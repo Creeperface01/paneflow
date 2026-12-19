@@ -433,7 +433,7 @@ pub(super) fn agent_rows(
     .into_iter()
     .filter_map(|candidate| {
         let workspace = workspaces.get(candidate.workspace_idx)?;
-        let session = workspace.agent_sessions.get(&candidate.session_key)?;
+        let session = crate::app::fork_resume::sidebar_session(workspace, candidate.session_key)?;
         let tab = workspace.tabs().get(candidate.tab_idx)?;
         let status = match (lane_state(candidate.rank), candidate.rank) {
             (Some(state), _) => AgentRowStatus::Lane(state),
@@ -3969,6 +3969,150 @@ mod tests {
         assert!(
             worst_frame < Duration::from_millis(16),
             "a full frame took {worst_frame:?}"
+        );
+    }
+
+    fn waiting_conversation(surface: u64, dot: paneflow_fork::Dot) -> AgentSession {
+        let recorded = paneflow_config::schema::AgentSessionRef {
+            runtime: "com.anthropic.claude-code".to_string(),
+            id: "9e0c3544-0000-4000-8000-000000000001".to_string(),
+            cwd: Some("/repo".to_string()),
+        };
+        crate::app::fork_resume::remembered_session(&recorded, Some(dot), surface)
+            .expect("a claude conversation")
+    }
+
+    fn remember(workspace: &mut Workspace, surface: u64, dot: paneflow_fork::Dot) {
+        workspace.fork_waiting.insert(
+            crate::app::fork_resume::fork_waiting_key(surface),
+            waiting_conversation(surface, dot),
+        );
+    }
+
+    fn section_rows(workspaces: &[Workspace], cx: &mut gpui::VisualTestContext) -> Vec<AgentRow> {
+        cx.update(|_, cx| {
+            agent_rows(
+                workspaces,
+                AgentScope::active_space_only(None),
+                Some(0),
+                AgentRowDetails::ALL,
+                Instant::now(),
+                cx,
+            )
+        })
+        .rows
+    }
+
+    #[gpui::test]
+    fn agent_candidates_list_a_waiting_conversation(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) = workspace_with_agents(cx, 1, "paneflow", &["Sidebar"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Done);
+        let workspaces = vec![workspace];
+        let candidates = cx.update(|_, cx| super::agent_candidates(&workspaces, None, cx));
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].surface_id, surfaces[0]);
+        assert_eq!(candidates[0].rank, AgentRank::Done);
+        assert_eq!(
+            candidates[0].session_key,
+            crate::app::fork_resume::fork_waiting_key(surfaces[0])
+        );
+    }
+
+    #[gpui::test]
+    fn a_waiting_conversation_row_carries_its_remembered_badge(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) =
+            workspace_with_agents(cx, 1, "paneflow", &["Sidebar", "Docs"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Waiting);
+        remember(&mut workspace, surfaces[1], paneflow_fork::Dot::Working);
+        let rows = section_rows(&[workspace], cx);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].surface_id, surfaces[0]);
+        assert_eq!(rows[0].rank, AgentRank::Blocked);
+        assert_eq!(rows[0].title, "Sidebar");
+        assert_eq!(rows[0].tool, TerminalAgent::ClaudeCode);
+        assert_eq!(
+            rows[0].fork,
+            Some(super::super::fork_dot::Badge::remembered(
+                paneflow_fork::Dot::Waiting
+            ))
+        );
+        assert_eq!(
+            rows[1].fork,
+            Some(super::super::fork_dot::Badge::remembered(
+                paneflow_fork::Dot::Working
+            ))
+        );
+        assert!(rows[1].fork.is_some_and(|badge| badge.stopped()));
+    }
+
+    #[gpui::test]
+    fn a_resumed_conversation_has_one_row(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) = workspace_with_agents(cx, 1, "paneflow", &["Sidebar"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Done);
+        let mut live = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Thinking,
+            true,
+            surfaces[0],
+            Duration::from_secs(60),
+        );
+        live.fork_dot = Some(paneflow_fork::Dot::Working);
+        workspace.agent_sessions.insert(1, live);
+        let rows = section_rows(&[workspace], cx);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rank, AgentRank::Working);
+        assert_eq!(
+            rows[0].fork,
+            Some(super::super::fork_dot::Badge::live(
+                paneflow_fork::Dot::Working
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn a_remembered_needs_you_row_never_raises_attention(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) =
+            workspace_with_agents(cx, 1, "paneflow", &["Sidebar", "Docs"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Waiting);
+        remember(&mut workspace, surfaces[1], paneflow_fork::Dot::Done);
+        let workspaces = vec![workspace];
+        assert_eq!(section_rows(&workspaces, cx).len(), 2);
+        assert!(
+            cx.update(|_, cx| super::super::agents::awaiting_agent_surfaces(&workspaces, None, cx))
+                .is_empty()
+        );
+        assert!(
+            cx.update(|_, cx| crate::app::agent_send::workspace_agent_targets(&workspaces, 0, cx))
+                .is_empty()
+        );
+    }
+
+    #[gpui::test]
+    fn a_live_needs_you_row_still_raises_attention_beside_a_remembered_one(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) =
+            workspace_with_agents(cx, 1, "paneflow", &["Sidebar", "Docs"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Waiting);
+        workspace.agent_sessions.insert(
+            1,
+            agent(
+                TerminalAgent::ClaudeCode,
+                AgentState::WaitingForInput,
+                true,
+                surfaces[1],
+                Duration::from_secs(60),
+            ),
+        );
+        let workspaces = vec![workspace];
+        assert_eq!(
+            cx.update(|_, cx| super::super::agents::awaiting_agent_surfaces(&workspaces, None, cx)),
+            vec![surfaces[1]]
         );
     }
 }

@@ -92,7 +92,7 @@ pub(crate) fn agent_candidates(
     let display = crate::PaneFlowApp::compute_display_order(workspaces, active_space);
     let mut candidates = Vec::new();
     for (workspace_idx, workspace) in workspaces.iter().enumerate() {
-        if workspace.agent_sessions.is_empty() {
+        if !crate::app::fork_resume::has_sidebar_sessions(workspace) {
             continue;
         }
         let in_active_space = crate::app::spaces::in_space(workspace, active_space);
@@ -116,7 +116,7 @@ pub(crate) fn agent_candidates(
                     .collect::<Vec<_>>()
             })
             .collect();
-        for (&session_key, session) in &workspace.agent_sessions {
+        for (session_key, session) in crate::app::fork_resume::keyed_sidebar_sessions(workspace) {
             let Some(surface_id) = session.surface_id else {
                 continue;
             };
@@ -152,6 +152,9 @@ pub(crate) fn awaiting_agent_surfaces(
     order_agents(agent_candidates(workspaces, active_space, cx), false)
         .into_iter()
         .filter(|candidate| candidate.rank.awaits_user())
+        .filter(|candidate| {
+            !crate::app::fork_resume::is_remembered_candidate(workspaces, candidate)
+        })
         .map(|candidate| candidate.surface_id)
         .collect()
 }

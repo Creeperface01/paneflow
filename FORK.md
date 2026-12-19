@@ -47,6 +47,10 @@ This fork shows Jan's six Claude Code statuses as coloured badges in the PaneFlo
 | `src-app/src/app/sidebar/lane.rs` | `STATUS_BADGE_HEIGHT`, `STATUS_BADGE_PADDING_X`, `STATUS_BADGE_RADIUS`, `STATUS_BADGE_TINT_DARK`, `STATUS_BADGE_TINT_LIGHT` | `pub(super)`, so `fork_dot::render_badge` draws with upstream's status badge geometry |
 | `src-app/src/app/sidebar/status_groups.rs` | `tab_group_status` | An idle dot puts the tab in the Idle group |
 | `src-app/src/app/sidebar/agents_section.rs` | `AgentRow`, field `fork`, `agent_rows` | The Agents section row carries its session's `fork_dot::Badge` |
+| `src-app/src/app/sidebar/agents.rs` | `agent_candidates` | Lists a waiting conversation: the skip and the session loop go through `fork_resume::has_sidebar_sessions` and `keyed_sidebar_sessions` |
+| `src-app/src/app/sidebar/agents.rs` | `awaiting_agent_surfaces` | A remembered row never counts as awaiting you (`fork_resume::is_remembered_candidate`), so the jump-to-next-waiting never lands on it |
+| `src-app/src/app/sidebar/agents_section.rs` | `agent_rows` | Looks the session up through `fork_resume::sidebar_session`, which finds a remembered one |
+| `src-app/src/app/sidebar/agents_section.rs` | `mod tests`: `agent_candidates_list_a_waiting_conversation`, `a_waiting_conversation_row_carries_its_remembered_badge`, `a_resumed_conversation_has_one_row`, `a_remembered_needs_you_row_never_raises_attention`, `a_live_needs_you_row_still_raises_attention_beside_a_remembered_one` | Fork tests |
 | `src-app/src/app/sidebar/agents_section.rs` | `render_agent_status` | Draws the row's badge in place of the spinner, the badge or `No status`, idle rows included |
 | `src-app/src/app/sidebar/space_switcher.rs` | `render_attention_mark` | `fork: None` on its summary; the hidden-space button keeps PaneFlow's glyphs |
 | `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `tab_row.rs`, `agents_section.rs` | `mod tests`: `fork: None` on the existing summary and row literals | The new field |

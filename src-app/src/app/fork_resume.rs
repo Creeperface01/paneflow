@@ -166,14 +166,48 @@ pub(crate) fn remembered_session(
     )
 }
 
-pub(crate) fn sidebar_sessions(ws: &Workspace) -> impl Iterator<Item = &AgentSession> {
+fn shadowed_by_live(ws: &Workspace, remembered: &AgentSession) -> bool {
     ws.agent_sessions
         .values()
-        .chain(ws.fork_waiting.values().filter(move |remembered| {
-            !ws.agent_sessions
-                .values()
-                .any(|live| live.surface_id == remembered.surface_id)
-        }))
+        .any(|live| live.surface_id == remembered.surface_id)
+}
+
+pub(crate) fn keyed_sidebar_sessions(ws: &Workspace) -> impl Iterator<Item = (u32, &AgentSession)> {
+    ws.agent_sessions
+        .iter()
+        .map(|(key, session)| (*key, session))
+        .chain(
+            ws.fork_waiting
+                .iter()
+                .filter(move |(_, remembered)| !shadowed_by_live(ws, remembered))
+                .map(|(key, session)| (*key, session)),
+        )
+}
+
+pub(crate) fn sidebar_sessions(ws: &Workspace) -> impl Iterator<Item = &AgentSession> {
+    keyed_sidebar_sessions(ws).map(|(_, session)| session)
+}
+
+pub(crate) fn has_sidebar_sessions(ws: &Workspace) -> bool {
+    keyed_sidebar_sessions(ws).next().is_some()
+}
+
+pub(crate) fn sidebar_session(ws: &Workspace, key: u32) -> Option<&AgentSession> {
+    ws.agent_sessions.get(&key).or_else(|| {
+        ws.fork_waiting
+            .get(&key)
+            .filter(|remembered| !shadowed_by_live(ws, remembered))
+    })
+}
+
+pub(crate) fn is_remembered_candidate(
+    workspaces: &[Workspace],
+    candidate: &crate::app::sidebar::agents::AgentCandidate,
+) -> bool {
+    workspaces
+        .get(candidate.workspace_idx)
+        .and_then(|workspace| sidebar_session(workspace, candidate.session_key))
+        .is_some_and(|session| session.fork_remembered)
 }
 
 pub(crate) fn remember_parked(workspaces: &mut [Workspace], surface: u64, cx: &mut App) -> bool {
