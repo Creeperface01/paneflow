@@ -18,8 +18,8 @@ pub(super) struct TabStatusGroup {
 }
 
 pub(super) fn tab_group_status(summary: Option<SidebarAgentSummary>) -> AgentGroupStatus {
-    if super::fork_dot::is_idle_mark(summary) {
-        return AgentGroupStatus::Idle;
+    if let Some(status) = super::fork_dot::mark_group(summary) {
+        return status;
     }
     match summary.map(|summary| summary.state) {
         Some(SidebarAgentState::NeedsInput) => AgentGroupStatus::NeedYou,

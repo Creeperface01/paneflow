@@ -7,6 +7,7 @@ use gpui::{
 use paneflow_fork::Dot;
 
 use super::agents::AgentRank;
+use super::agents_section::AgentGroupStatus;
 use super::lane::Lane;
 use super::lane::{
     STATUS_BADGE_HEIGHT, STATUS_BADGE_PADDING_X, STATUS_BADGE_RADIUS, STATUS_BADGE_TINT_DARK,
@@ -247,8 +248,10 @@ fn dot_summary(
     rank: AgentRank,
 ) -> SidebarAgentSummary {
     let shown = lane_state(rank);
+    let live_cue =
+        shown.filter(|state| !(badge.remembered && *state == SidebarAgentState::Thinking));
     SidebarAgentSummary {
-        state: shown.unwrap_or(SidebarAgentState::Finished),
+        state: live_cue.unwrap_or(SidebarAgentState::Finished),
         count: ranked
             .iter()
             .filter(|(held, _)| {
@@ -297,6 +300,25 @@ pub(super) fn is_idle_mark(summary: Option<SidebarAgentSummary>) -> bool {
     summary
         .and_then(|summary| summary.fork)
         .is_some_and(|mark| mark.idle)
+}
+
+pub(super) fn mark_group(summary: Option<SidebarAgentSummary>) -> Option<AgentGroupStatus> {
+    let mark = summary?.fork?;
+    if mark.idle {
+        Some(AgentGroupStatus::Idle)
+    } else if mark.badge.stopped() {
+        Some(AgentGroupStatus::Working)
+    } else {
+        None
+    }
+}
+
+pub(super) fn is_remembered(badge: Option<Badge>) -> bool {
+    badge.is_some_and(|badge| badge.remembered)
+}
+
+pub(super) fn spoken_state(badge: Option<Badge>) -> Option<&'static str> {
+    badge.filter(|badge| badge.remembered).map(Badge::tooltip)
 }
 
 pub(super) fn yields_to_pull_request(
@@ -1076,6 +1098,49 @@ mod tests {
             Some((1, Some(Badge::live(Dot::Working)))),
             "Working and Stopped stay apart"
         );
+    }
+
+    #[test]
+    fn a_stopped_winner_never_says_thinking_but_keeps_its_working_group() {
+        use super::super::agents_section::AgentGroupStatus;
+        use super::super::status_groups::tab_group_status;
+        use crate::app::pull_request::PrState;
+        let open_pr = Some(PullRequest {
+            number: 7,
+            state: PrState::Open,
+        });
+        for dot in [Dot::Working, Dot::Background] {
+            let stopped = Ranked {
+                remembered: true,
+                ..ranked(Some(dot), AgentRank::Working)
+            };
+            let decided = summary(&[stopped], 0)
+                .flatten()
+                .expect("a stopped badge is drawn");
+            assert_ne!(
+                decided.state,
+                SidebarAgentState::Thinking,
+                "{dot:?}: Thinking is upstream's working-now signal"
+            );
+            assert_eq!(
+                decided.fork,
+                Some(ForkMark {
+                    badge: Badge::remembered(dot),
+                    idle: false
+                })
+            );
+            assert_eq!(
+                tab_group_status(Some(decided)),
+                AgentGroupStatus::Working,
+                "{dot:?}"
+            );
+            assert!(!yields_to_pull_request(decided, open_pr), "{dot:?}");
+        }
+        let live = summary(&[ranked(Some(Dot::Working), AgentRank::Working)], 0)
+            .flatten()
+            .expect("a live badge is drawn");
+        assert_eq!(live.state, SidebarAgentState::Thinking);
+        assert_eq!(tab_group_status(Some(live)), AgentGroupStatus::Working);
     }
 
     #[test]

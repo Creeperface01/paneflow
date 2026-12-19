@@ -587,7 +587,7 @@ pub(super) fn agent_row_label(row: &AgentRow) -> String {
         "{}, {}, {place}, {}",
         row.tool.display_name(),
         row.title,
-        agent_row_spoken_state(row)
+        super::fork_dot::spoken_state(row.fork).unwrap_or_else(|| agent_row_spoken_state(row))
     )
 }
 
@@ -884,11 +884,12 @@ fn render_agent_row(
         .font_weight(FontWeight::MEDIUM)
         .text_color(ui.text)
         .debug_selector(move || format!("agent-title-{surface_id}"));
-    let shimmer = agent_title_shimmers(
-        row.status,
-        row.details,
-        crate::ui_primitives::reduce_motion(),
-    );
+    let shimmer = !super::fork_dot::is_remembered(row.fork)
+        && agent_title_shimmers(
+            row.status,
+            row.details,
+            crate::ui_primitives::reduce_motion(),
+        );
     let title = if shimmer {
         mark_shimmer_drawn();
         let (resting, glint) = crate::ui_primitives::shimmer::working_title_shimmer(ui);
@@ -4001,6 +4002,103 @@ mod tests {
             )
         })
         .rows
+    }
+
+    fn remembered_and_live_working_rows(cx: &mut TestAppContext) -> (AgentRow, AgentRow) {
+        let cx = cx.add_empty_window();
+        let (mut workspace, surfaces) =
+            workspace_with_agents(cx, 1, "paneflow", &["Sidebar", "Docs"]);
+        remember(&mut workspace, surfaces[0], paneflow_fork::Dot::Working);
+        let mut live = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Thinking,
+            true,
+            surfaces[1],
+            Duration::from_secs(60),
+        );
+        live.fork_dot = Some(paneflow_fork::Dot::Working);
+        workspace.agent_sessions.insert(1, live);
+        let rows = section_rows(&[workspace], cx);
+        let groups = agent_groups(&rows);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].status, AgentGroupStatus::Working);
+        assert_eq!(
+            groups[0].rows.len(),
+            2,
+            "a stopped row keeps its Working group"
+        );
+        let on = |surface: u64| {
+            rows.iter()
+                .find(|row| row.surface_id == surface)
+                .cloned()
+                .expect("row")
+        };
+        (on(surfaces[0]), on(surfaces[1]))
+    }
+
+    struct AgentRowClock {
+        row: AgentRow,
+        clock: crate::app::sidebar::SpinnerClock,
+    }
+
+    impl gpui::Render for AgentRowClock {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let root = div().w(px(SIDEBAR_WIDTH)).child(render_agent_row(
+                &self.row,
+                false,
+                crate::theme::ui_colors(),
+                Rc::new(|_, _, _| {}),
+            ));
+            self.clock.sync(cx);
+            root
+        }
+    }
+
+    fn agent_row_wakes(row: AgentRow, cx: &mut TestAppContext) -> usize {
+        let (view, cx) = cx.add_window_view(move |_, _| AgentRowClock {
+            row,
+            clock: crate::app::sidebar::SpinnerClock::default(),
+        });
+        let wakes = Rc::new(Cell::new(0));
+        let counted = wakes.clone();
+        cx.update(|window, cx| {
+            cx.observe(&view, move |_, _| counted.set(counted.get() + 1))
+                .detach();
+            window.draw(cx).clear(cx);
+        });
+        for _ in 0..300 {
+            cx.executor().advance_clock(Duration::from_millis(10));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        wakes.get()
+    }
+
+    #[gpui::test]
+    fn a_remembered_working_row_keeps_its_group_but_never_shimmers_or_says_working(
+        cx: &mut TestAppContext,
+    ) {
+        let (remembered, _) = remembered_and_live_working_rows(cx);
+        assert_eq!(remembered.rank, AgentRank::Working);
+        assert_eq!(
+            remembered.status,
+            AgentRowStatus::Lane(SidebarAgentState::Thinking)
+        );
+        let label = agent_row_label(&remembered);
+        assert!(
+            label.ends_with(", Was working when PaneFlow stopped; resumes when you open this tab"),
+            "{label}"
+        );
+        assert!(!label.ends_with(", working"), "{label}");
+        assert_eq!(agent_row_wakes(remembered, cx), 0);
+    }
+
+    #[gpui::test]
+    fn a_live_working_row_still_shimmers_and_says_working(cx: &mut TestAppContext) {
+        let (_, live) = remembered_and_live_working_rows(cx);
+        let label = agent_row_label(&live);
+        assert!(label.ends_with(", working"), "{label}");
+        assert!(agent_row_wakes(live, cx) > 0);
     }
 
     #[gpui::test]

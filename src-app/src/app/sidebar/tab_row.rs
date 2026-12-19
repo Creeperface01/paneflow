@@ -556,6 +556,122 @@ mod tests {
         ));
     }
 
+    fn working_claude_lane(remembered: bool) -> Option<Lane> {
+        let mut ws = Workspace::empty_with_cwd_and_id(
+            1,
+            "paneflow".to_string(),
+            std::path::PathBuf::from("repo"),
+        );
+        if remembered {
+            let recorded = paneflow_config::schema::AgentSessionRef {
+                runtime: "com.anthropic.claude-code".to_string(),
+                id: "3922faec-860a-47b1-8f2d-e6b9488c467c".to_string(),
+                cwd: Some("/repo".to_string()),
+            };
+            ws.fork_waiting.insert(
+                crate::app::fork_resume::fork_waiting_key(7),
+                crate::app::fork_resume::remembered_session(
+                    &recorded,
+                    Some(paneflow_fork::Dot::Working),
+                    7,
+                )
+                .expect("a Claude conversation is remembered"),
+            );
+        } else {
+            let mut live = crate::ai_types::AgentSession::new(
+                crate::agent_launcher::TerminalAgent::ClaudeCode,
+                crate::ai_types::AgentState::Thinking,
+            );
+            live.surface_id = Some(7);
+            live.program_status_capable = true;
+            live.fork_dot = Some(paneflow_fork::Dot::Working);
+            ws.agent_sessions.insert(1, live);
+        }
+        infer_lane(
+            tab_row_agent_summary(
+                super::super::meta::TreeStatus::Shown,
+                &ws,
+                &std::collections::HashSet::from([7u64]),
+            ),
+            None,
+        )
+    }
+
+    struct TabTitleClock {
+        lane: Option<Lane>,
+        clock: SpinnerClock,
+    }
+
+    impl gpui::Render for TabTitleClock {
+        fn render(
+            &mut self,
+            _window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            if tab_title_shimmers(
+                paneflow_config::schema::SidebarShow::default(),
+                self.lane.as_ref(),
+                false,
+            ) {
+                lane::mark_shimmer_drawn();
+            }
+            let root = div().child(render_lane_slot(
+                self.lane,
+                "tab-7",
+                |_| SharedString::default(),
+                crate::theme::ui_colors(),
+            ));
+            self.clock.sync(cx);
+            root
+        }
+    }
+
+    fn tab_title_wakes(lane: Option<Lane>, cx: &mut gpui::TestAppContext) -> usize {
+        let (view, cx) = cx.add_window_view(move |_, _| TabTitleClock {
+            lane,
+            clock: SpinnerClock::default(),
+        });
+        let wakes = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = wakes.clone();
+        cx.update(|window, cx| {
+            cx.observe(&view, move |_, _| counted.set(counted.get() + 1))
+                .detach();
+            window.draw(cx).clear(cx);
+        });
+        for _ in 0..300 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+        wakes.get()
+    }
+
+    #[gpui::test]
+    fn a_remembered_working_tab_neither_shimmers_nor_wakes_the_clock(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let lane = working_claude_lane(true);
+        assert!(lane.is_some(), "the remembered badge is drawn");
+        assert!(!tab_title_shimmers(
+            paneflow_config::schema::SidebarShow::default(),
+            lane.as_ref(),
+            false
+        ));
+        assert_eq!(tab_title_wakes(lane, cx), 0);
+    }
+
+    #[gpui::test]
+    fn a_live_working_tab_still_shimmers_and_wakes_the_clock(cx: &mut gpui::TestAppContext) {
+        let lane = working_claude_lane(false);
+        assert!(tab_title_shimmers(
+            paneflow_config::schema::SidebarShow::default(),
+            lane.as_ref(),
+            false
+        ));
+        assert!(tab_title_wakes(lane, cx) > 0);
+    }
+
     fn dirty() -> crate::workspace::GitDiffStats {
         crate::workspace::GitDiffStats {
             files_changed: 3,
