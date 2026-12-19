@@ -124,6 +124,7 @@ fn open_with_build_id(home: &Path, build_id: String) -> Result<RunningWorker, Wo
     };
     let mut state = WorkerState::new(home);
     state.set_fork_dir(paneflow_fork::state_dir());
+    paneflow_fork::spawn_last_dots_writer(paneflow_fork::last_dots_path_in(home));
     let rebuilt = state.rebuild_from_home(home);
     log::info!("paneflow-serve: rebuilt {rebuilt} sessions from manifests and seeds");
     let worker = Arc::new(Worker {

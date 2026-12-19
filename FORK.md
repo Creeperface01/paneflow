@@ -17,10 +17,12 @@ This fork shows Jan's six Claude Code statuses as coloured badges in the PaneFlo
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::agent_declaration` | The dot's declaration wins over the agent's own, so `Status`, notifications, unread, `paneflow ps` and `paneflow wait` follow the dot |
 | `crates/paneflow-serve/src/state.rs` | `SessionEntry::to_value` | Puts `fork_dot` on the worker's session snapshot, which the desktop reads |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState`, field `fork_dir`, `WorkerState::new`, `WorkerState::set_fork_dir` | The worker knows the state folder |
+| `crates/paneflow-serve/src/state.rs` | `SessionEntry::follow_fork_dot` (second change) | Records the followed dot as the Claude session's last dot, for the saved `last-dots.json` |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState::rebuild_from_home` | Reads each rebuilt session's dot and adopts its verdict before the first derive, so a restart records, notifies and counts nothing |
 | `crates/paneflow-serve/src/state.rs` | `WorkerState::derive` | Re-reads the dot before each verdict, so a Claude that exited to its shell drops the dot |
 | `crates/paneflow-serve/src/server.rs` | `Worker::publish` | Puts `fork_dot` on each event frame |
 | `crates/paneflow-serve/src/worker.rs` | `open_with_build_id` | Sets the state folder before the rebuild, and sweeps when a state file changes |
+| `crates/paneflow-serve/src/worker.rs` | `open_with_build_id` (second change) | Starts the writer that saves each session's last dot to `<home>/fork/last-dots.json` |
 | `crates/paneflow-serve/src/state.rs`, `crates/paneflow-serve/src/worker.rs` | `mod tests`: the tests after `a_program_that_declares_nothing_and_sends_no_hook_counts_nothing`, and `a_dot_file_write_is_broadcast` with its `projection_broadcasts` helper | The fork's worker tests |
 | `crates/paneflow-serve/src/server.rs` | `mod tests` (new) | Tests that event frames carry `fork_dot` |
 | `src-app/Cargo.toml` | `[dependencies]` | The desktop uses the fork crate |

@@ -34,6 +34,10 @@ impl DotOverride {
         self.dot
     }
 
+    pub fn hook_session(&self) -> Option<&str> {
+        self.hook_session.as_deref()
+    }
+
     pub fn declaration(&self) -> Option<&DeclaredStatus> {
         self.declaration.as_ref()
     }

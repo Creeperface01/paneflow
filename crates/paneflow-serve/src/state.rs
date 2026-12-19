@@ -183,7 +183,7 @@ impl SessionEntry {
     }
 
     fn follow_fork_dot(&mut self, dir: Option<&Path>) -> bool {
-        self.fork.follow(
+        let changed = self.fork.follow(
             dir,
             self.foreground_runtime
                 .and_then(paneflow_agent_config::runtime_catalog::runtime_by_id)
@@ -192,7 +192,16 @@ impl SessionEntry {
             self.activity
                 .as_ref()
                 .and_then(|activity| activity.provider_session_id.as_deref()),
-        )
+        );
+        let provider_session = self
+            .activity
+            .as_ref()
+            .and_then(|activity| activity.provider_session_id.as_deref())
+            .or(self.fork.hook_session());
+        if let (Some(id), Some(dot)) = (provider_session, self.fork.dot()) {
+            paneflow_fork::note_last_dot(id, dot);
+        }
+        changed
     }
 
     fn declared_verdict(&self) -> (Status, ActivitySource) {
@@ -2425,5 +2434,50 @@ mod tests {
         state.sweep();
         assert_eq!(fork_dot(&state, &session), "working");
         assert_eq!(state.get(&session).unwrap().status(), "busy");
+    }
+
+    #[test]
+    fn a_followed_dot_becomes_the_sessions_last_dot() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let claude_session = "last-dot-followed";
+        let mut state = dotted(home.path(), dots.path());
+        state.apply_core_snapshot(&[agent_row(&session)]);
+        state
+            .apply_core_event(&claude_started(&session, claude_session))
+            .expect("the hook projects");
+        assert_eq!(paneflow_fork::last_dot(claude_session), None);
+
+        write_dot(dots.path(), claude_session, "done");
+        state.sweep();
+
+        assert_eq!(
+            paneflow_fork::last_dot(claude_session),
+            Some(paneflow_fork::Dot::Done)
+        );
+    }
+
+    #[test]
+    fn a_dot_cleared_when_claude_leaves_keeps_the_last_one() {
+        let (home, dots) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let session = SessionId::new();
+        let claude_session = "last-dot-kept";
+        let mut state = dotted(home.path(), dots.path());
+        state.apply_core_snapshot(&[agent_row(&session)]);
+        state
+            .apply_core_event(&claude_started(&session, claude_session))
+            .expect("the hook projects");
+        write_dot(dots.path(), claude_session, "done");
+        state.sweep();
+        assert_eq!(fork_dot(&state, &session), "done");
+
+        state.apply_core_session(&core_row(&session));
+        state.sweep();
+
+        assert_eq!(fork_dot(&state, &session), Value::Null);
+        assert_eq!(
+            paneflow_fork::last_dot(claude_session),
+            Some(paneflow_fork::Dot::Done)
+        );
     }
 }

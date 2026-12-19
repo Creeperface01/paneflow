@@ -4762,6 +4762,7 @@ dependencies = [
  "notify",
  "paneflow-host",
  "serde",
+ "serde_json",
  "tempfile",
 ]
 
