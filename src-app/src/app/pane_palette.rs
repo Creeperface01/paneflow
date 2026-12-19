@@ -374,7 +374,11 @@ impl PaneFlowApp {
         cx.notify();
     }
 
-    fn pane_palette_set_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn pane_palette_set_error(
+        &mut self,
+        message: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(palette) = self.pane_palette.as_mut() {
             palette.error = Some(message.into());
             cx.notify();

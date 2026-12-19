@@ -167,7 +167,7 @@ impl PaneFlowApp {
             0.
         };
         let open_new_tab = cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.open_pane_palette(idx, window, cx);
+            this.open_claude_tab(idx, window, cx);
             cx.stop_propagation();
         });
 

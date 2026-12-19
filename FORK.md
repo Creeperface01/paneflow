@@ -44,6 +44,10 @@ This fork shows Jan's six Claude Code status dots in the PaneFlow sidebar: 🔵 
 | `src-app/src/app/sidebar/space_switcher.rs` | `render_attention_mark` | `fork: None` on its summary; the hidden-space button keeps PaneFlow's glyphs |
 | `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `tab_row.rs`, `agents_section.rs` | `mod tests`: `fork: None` on the existing summary and row literals | The new field |
 | `src-app/src/app/sidebar/meta.rs`, `lane.rs`, `status_groups.rs`, `agents_section.rs` | `mod tests`: `a_summary_of_only_seen_green_is_an_idle_mark`, `an_open_pr_wins_over_an_idle_mark_but_not_over_a_working_one`, `an_idle_mark_goes_to_the_idle_group`, `the_agents_section_draws_a_dot_for_a_claude_row` | Fork tests |
+| `src-app/src/app/mod.rs` | module list | Declares `fork_claude_tab` |
+| `src-app/src/app/sidebar/workspace_row.rs` | `open_new_tab` listener | The project row's `+` calls `open_claude_tab` in place of `open_pane_palette` |
+| `src-app/src/app/sidebar/status_groups.rs` | `open_new_tab_in` | Same swap for the status-group `+` |
+| `src-app/src/app/pane_palette.rs` | `pane_palette_set_error` | `pub(crate)`, so `open_claude_tab` can report a hidden Claude Code |
 | `src-app/src/update/checker.rs` | `check_github_release`, `mod tests`: `a_fork_build_never_reports_an_update` | Returns `UpToDate` first when `paneflow_fork::UPDATES_DISABLED`, so the fork never fetches or installs an upstream release |
 
 ## Dev build
