@@ -108,7 +108,7 @@ Ask Jan first, then do it together.
 5. Open it and resume the sessions with `claude --resume`.
 6. Note the date, base tag and commit below.
 
-Installed on: 
+Installed on: 2026-12-19, base tag v0.20.0, commit 74b4544b, built with runtime_shaders.
 
 ## Rebase onto a new release
 
