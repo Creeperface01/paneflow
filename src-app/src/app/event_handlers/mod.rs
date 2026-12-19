@@ -693,6 +693,7 @@ impl PaneFlowApp {
             terminal::TerminalEvent::HostLinkResolved => {
                 self.note_host_link_resolved(&terminal, cx);
                 self.refresh_owned_sessions(cx);
+                self.fork_adopt_kept(&terminal, cx);
             }
         }
     }

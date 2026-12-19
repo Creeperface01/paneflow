@@ -88,6 +88,7 @@ pub(crate) struct ForkResume {
     carried_path: Option<PathBuf>,
     remembered: HashMap<u64, AgentSessionRef>,
     resumed: HashMap<u64, bool>,
+    kept: HashMap<u64, AgentSessionRef>,
     order: Arc<WriteOrder>,
     carried_order: Arc<WriteOrder>,
 }
@@ -293,11 +294,11 @@ pub(crate) fn remembered_session(
 }
 
 fn resumed_outlasts(live: &AgentSession, remembered: &AgentSession, seen: bool) -> bool {
-    live.state != AgentState::Errored
-        && match live.fork_dot {
-            None | Some(Dot::New) => true,
-            dot => !seen && dot == remembered.fork_dot,
-        }
+    match live.fork_dot {
+        Some(Dot::New) => true,
+        None => live.state != AgentState::Errored,
+        dot => !seen && dot == remembered.fork_dot,
+    }
 }
 
 fn standing_in<'a>(ws: &'a Workspace, live: &AgentSession) -> Option<&'a AgentSession> {
@@ -504,9 +505,7 @@ fn remembered_standing(
     {
         return Standing::Ends;
     }
-    let reset = lives
-        .iter()
-        .any(|live| matches!(live.fork_dot, None | Some(Dot::New)));
+    let reset = lives.iter().any(|live| live.fork_dot == Some(Dot::New));
     if reset && !seen {
         Standing::Seen
     } else {
@@ -802,7 +801,7 @@ fn unlist(recorded: &AgentSessionRef, cx: &mut App) -> bool {
     removed
 }
 
-pub(crate) fn rearms_on_reattach(view: &TerminalView, cx: &mut App) -> bool {
+pub(crate) fn rearms_on_reattach(view: &TerminalView, cx: &mut Context<TerminalView>) -> bool {
     let Some(recorded) = view.agent_session().cloned() else {
         return false;
     };
@@ -812,14 +811,56 @@ pub(crate) fn rearms_on_reattach(view: &TerminalView, cx: &mut App) -> bool {
         }
         unlist(&recorded, cx);
     }
-    uncarry(&recorded, cx);
+    let surface = cx.entity_id().as_u64();
+    if cx
+        .try_global::<ForkResume>()
+        .is_some_and(|resume| resume.carried.contains_key(&recorded.id))
+    {
+        cx.global_mut::<ForkResume>().kept.insert(surface, recorded);
+    }
     false
 }
 
-fn uncarry(recorded: &AgentSessionRef, cx: &mut App) {
-    if cx.has_global::<ForkResume>() && cx.global_mut::<ForkResume>().uncarry(&recorded.id) {
-        persist_carried(cx);
-    }
+pub(crate) fn adopt_kept(
+    workspaces: &mut [Workspace],
+    terminal: &Entity<TerminalView>,
+    cx: &mut App,
+) -> bool {
+    let surface = terminal.entity_id().as_u64();
+    let Some(kept) = cx
+        .try_global::<ForkResume>()
+        .and_then(|resume| resume.kept.get(&surface).cloned())
+    else {
+        return false;
+    };
+    let resume = cx.global_mut::<ForkResume>();
+    resume.kept.remove(&surface);
+    let dot = resume
+        .carried
+        .get(&kept.id)
+        .copied()
+        .filter(|dot| *dot != Dot::New);
+    let same = terminal
+        .read(cx)
+        .agent_session()
+        .is_some_and(|now| same_conversation(&kept, now));
+    let Some(mut session) = dot
+        .filter(|_| same)
+        .and_then(|dot| remembered_session(&kept, Some(dot), surface))
+    else {
+        return false;
+    };
+    session.fork_resumed = true;
+    let Some(home) = workspaces.iter_mut().find(|workspace| {
+        find_terminal_by_surface_id(std::slice::from_ref(*workspace), surface, cx).is_some()
+    }) else {
+        return false;
+    };
+    home.fork_waiting.insert(fork_waiting_key(surface), session);
+    let resume = cx.global_mut::<ForkResume>();
+    resume.resumed.insert(surface, false);
+    resume.remembered.insert(surface, kept);
+    true
 }
 
 impl PaneFlowApp {
@@ -856,6 +897,16 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         if mark_resumed(&mut self.workspaces, terminal, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fork_adopt_kept(
+        &mut self,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        if adopt_kept(&mut self.workspaces, terminal, cx) {
             cx.notify();
         }
     }
@@ -2219,7 +2270,7 @@ mod tests {
         let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
         drain_writes(&mut workspaces, &terminals[0], cx);
 
-        for dot in [None, Some(Dot::New)] {
+        for (dot, seen) in [(None, false), (Some(Dot::New), true)] {
             worker_reports(&mut workspaces, surface, &claude_row("finished", true, dot));
             assert_eq!(workspaces[0].agent_sessions.len(), 1, "{dot:?}");
             assert!(!settle(&mut workspaces, cx), "{dot:?}");
@@ -2229,7 +2280,11 @@ mod tests {
                 vec![(Some(Dot::Waiting), true)],
                 "{dot:?}: the remembered Waiting stands in for the idle live session"
             );
-            assert_eq!(resumed_and_seen(surface, cx), Some(true), "{dot:?}");
+            assert_eq!(
+                resumed_and_seen(surface, cx),
+                Some(seen),
+                "{dot:?}: only an idle dot counts as seen"
+            );
         }
         cx.update(|_, cx| {
             let candidates = crate::app::sidebar::agents::agent_candidates(&workspaces, None, cx);
@@ -2437,6 +2492,80 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_resumed_badge_outlasts_a_dotless_session_then_the_stale_status(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+
+        for (state, dot, seen) in [
+            ("finished", None, false),
+            ("waiting_for_input", Some(Dot::Waiting), false),
+            ("finished", Some(Dot::New), true),
+        ] {
+            worker_reports(&mut workspaces, surface, &claude_row(state, true, dot));
+            assert!(!settle(&mut workspaces, cx), "{dot:?}");
+            assert!(entry_of(&workspaces, surface).is_some(), "{dot:?}");
+            assert_eq!(
+                carried_now(cx).get(FIRST_ID),
+                Some(&Dot::Waiting),
+                "{dot:?}"
+            );
+            assert_eq!(
+                on_surface(&workspaces[0], surface),
+                vec![(Some(Dot::Waiting), true)],
+                "{dot:?}: only the remembered Waiting shows"
+            );
+            assert_eq!(resumed_and_seen(surface, cx), Some(seen), "{dot:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_resumed_error_outlasts_the_stale_error_left_from_before_the_restart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Error), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("errored", true, Some(Dot::Error)),
+        );
+        assert!(
+            !settle(&mut workspaces, cx),
+            "a stale error dot declares the errored state, which is no crash"
+        );
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Error), true)]
+        );
+        assert_eq!(carried_now(cx).get(FIRST_ID), Some(&Dot::Error));
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+        assert_eq!(resumed_and_seen(surface, cx), Some(true));
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("errored", true, Some(Dot::Error)),
+        );
+        assert!(
+            settle(&mut workspaces, cx),
+            "an error after the resume is live"
+        );
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(carried_now(cx).is_empty());
+    }
+
+    #[gpui::test]
     fn a_saved_idle_shows_the_live_badge_after_the_resume(cx: &mut gpui::TestAppContext) {
         let cx = cx.add_empty_window();
         let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::New), None), 2, cx);
@@ -2529,28 +2658,118 @@ mod tests {
         assert_eq!(resumed_and_seen(surface, cx), None);
     }
 
+    fn kept_restart(
+        resume: ForkResume,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<TerminalView>, Entity<TerminalView>, Vec<Workspace>) {
+        cx.update(|_, cx| cx.set_global(resume));
+        let terminals: Terminals =
+            std::array::from_fn(|_| cx.new(|cx| TerminalView::display_only_for_test(1, cx)));
+        let [shown, shown_twin, kept, other] = &terminals;
+        kept.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        other.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(SECOND_ID)), true);
+        });
+        let workspaces = two_tab_workspace([shown, shown_twin], [kept, other], cx);
+        (kept.clone(), other.clone(), workspaces)
+    }
+
+    fn adopt(
+        workspaces: &mut [Workspace],
+        terminal: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> bool {
+        cx.update(|_, cx| adopt_kept(workspaces, terminal, cx))
+    }
+
     #[gpui::test]
-    fn a_kept_session_drops_its_carried_status(cx: &mut gpui::TestAppContext) {
+    fn a_kept_session_without_a_carry_carries_nothing(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut resume = ForkResume::waiting_on(&[claude(SECOND_ID)]);
+        resume.carry(SECOND_ID, Dot::Done);
+        let (kept, waiting, mut workspaces) = kept_restart(resume, cx);
+
+        assert!(!kept.update(cx, |view, cx| rearms_on_reattach(view, cx)));
+        assert!(waiting.update(cx, |view, cx| rearms_on_reattach(view, cx)));
+        assert!(!adopt(&mut workspaces, &kept, cx));
+        assert!(!adopt(&mut workspaces, &waiting, cx));
+        assert!(workspaces[0].fork_waiting.is_empty());
+        assert_eq!(
+            carried_now(cx),
+            HashMap::from([(SECOND_ID.to_string(), Dot::Done)]),
+            "a kept session with nothing carried carries nothing, and a re-armed one keeps its carry for its typed resume"
+        );
+    }
+
+    #[gpui::test]
+    fn a_kept_session_keeps_its_carried_status_across_a_keep_restart(
+        cx: &mut gpui::TestAppContext,
+    ) {
         let cx = cx.add_empty_window();
         let mut resume = ForkResume::waiting_on(&[claude(SECOND_ID)]);
         resume.carry(FIRST_ID, Dot::Waiting);
         resume.carry(SECOND_ID, Dot::Done);
-        cx.update(|_, cx| cx.set_global(resume));
-        let terminal =
-            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
-        let (kept, waiting) = (terminal(cx), terminal(cx));
-        kept.update(cx, |view, _| {
-            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        let (kept, running, mut workspaces) = kept_restart(resume, cx);
+        running.update(cx, |view, _| {
+            view.terminal.detected_agent = Some(TerminalAgent::ClaudeCode);
         });
-        waiting.update(cx, |view, _| {
-            view.restore_agent_session(Some(claude(SECOND_ID)), true);
-        });
+
         assert!(!kept.update(cx, |view, cx| rearms_on_reattach(view, cx)));
-        assert!(waiting.update(cx, |view, cx| rearms_on_reattach(view, cx)));
+        assert!(
+            !running.update(cx, |view, cx| rearms_on_reattach(view, cx)),
+            "a pane whose agent runs is never re-armed"
+        );
+        assert!(cx.update(|_, cx| !cx.global::<ForkResume>().is_waiting(&claude(SECOND_ID))));
+        assert!(adopt(&mut workspaces, &kept, cx));
+        assert!(adopt(&mut workspaces, &running, cx));
+        assert!(!adopt(&mut workspaces, &kept, cx), "adopted once");
+        for (terminal, dot) in [(&kept, Dot::Waiting), (&running, Dot::Done)] {
+            let surface = terminal.entity_id().as_u64();
+            let entry = entry_of(&workspaces, surface).expect("the kept tab keeps its status");
+            assert_eq!(entry.fork_dot, Some(dot));
+            assert!(entry.fork_remembered && entry.fork_resumed);
+            assert_eq!(resumed_and_seen(surface, cx), Some(false));
+            assert!(
+                terminal.read_with(cx, |view, _| view
+                    .terminal
+                    .queued_raw_input_for_test()
+                    .is_empty()),
+                "nothing is typed"
+            );
+        }
         assert_eq!(
             carried_now(cx),
-            HashMap::from([(SECOND_ID.to_string(), Dot::Done)]),
-            "a kept session runs its own Claude, so nothing is carried for it"
+            HashMap::from([
+                (FIRST_ID.to_string(), Dot::Waiting),
+                (SECOND_ID.to_string(), Dot::Done),
+            ])
+        );
+
+        let surface = kept.entity_id().as_u64();
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+        assert_eq!(resumed_and_seen(surface, cx), Some(true));
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Waiting), true)]
+        );
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("thinking", true, Some(Dot::Working)),
+        );
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert_eq!(
+            carried_now(cx),
+            HashMap::from([(SECOND_ID.to_string(), Dot::Done)])
         );
     }
 }
