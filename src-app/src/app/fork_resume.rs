@@ -273,7 +273,11 @@ fn remembered_stands(
     let view = terminal.read(cx);
     !matches!(
         view.conversation_banner(),
-        Some(ConversationBanner::ResumeFailed { .. } | ConversationBanner::FolderMissing { .. })
+        Some(
+            ConversationBanner::ResumeFailed { .. }
+                | ConversationBanner::FolderMissing { .. }
+                | ConversationBanner::OfferResume
+        )
     ) && recorded
         .get(&surface)
         .is_some_and(|recorded| view.agent_session() == Some(recorded))
@@ -1360,6 +1364,42 @@ mod tests {
         assert_eq!(ended(&mut workspaces, cx), vec![surface]);
         assert!(workspaces[0].fork_waiting.is_empty());
         assert_eq!(sidebar_sessions(&workspaces[0]).count(), 1);
+    }
+
+    #[gpui::test]
+    fn an_offered_resume_ends_the_remembered_entry(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (shown, shown_twin, hidden, hidden_twin) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        hidden.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        let mut workspaces = two_tab_workspace([&shown, &shown_twin], [&hidden, &hidden_twin], cx);
+        let surface = hidden.entity_id().as_u64();
+        remembered_on(&mut workspaces[0], surface, Dot::Waiting);
+        let recorded = HashMap::from([(surface, claude(FIRST_ID))]);
+        assert!(
+            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx))
+                .is_empty()
+        );
+
+        hidden.update(cx, |view, cx| {
+            view.terminal.write_to_pty(b"ls".to_vec());
+            view.write_conversation_resume(cx);
+            assert_eq!(
+                view.conversation_banner(),
+                Some(&ConversationBanner::OfferResume),
+                "input typed before the resume turns it into an offer"
+            );
+        });
+        assert_eq!(
+            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx)),
+            vec![surface],
+            "an offer no longer resumes when the tab is opened"
+        );
+        assert!(workspaces[0].fork_waiting.is_empty());
     }
 
     #[gpui::test]
