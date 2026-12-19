@@ -116,6 +116,14 @@ impl ForkResume {
         self.waiting.len() != before
     }
 
+    pub(crate) fn agent_session_changed(
+        &mut self,
+        recorded: Option<&AgentSessionRef>,
+        live: bool,
+    ) -> bool {
+        live && recorded.is_some_and(|recorded| self.resumed(recorded))
+    }
+
     #[allow(dead_code, reason = "remembered badges read the startup dots")]
     pub(crate) fn last_dot(&self, id: &str) -> Option<Dot> {
         self.last_dots.get(id).copied()
@@ -163,6 +171,19 @@ pub(crate) fn is_waiting(recorded: Option<&AgentSessionRef>, cx: &App) -> bool {
     })
 }
 
+pub(crate) fn agent_session_changed(terminal: &Entity<TerminalView>, cx: &mut App) {
+    let view = terminal.read(cx);
+    let (recorded, live) = (view.agent_session().cloned(), view.conversation_is_live());
+    if live
+        && is_waiting(recorded.as_ref(), cx)
+        && cx
+            .global_mut::<ForkResume>()
+            .agent_session_changed(recorded.as_ref(), live)
+    {
+        persist_waiting(cx);
+    }
+}
+
 fn visit_surfaces(
     workspaces: &[Workspace],
     shown: Option<usize>,
@@ -175,12 +196,7 @@ fn visit_surfaces(
             let tab_shown = shown == Some(ws_idx) && tab_idx == active_tab;
             for pane_entity in tab.collect_panes() {
                 let pane = pane_entity.read(cx);
-                let pane_shown = pane.detached.is_some()
-                    || (tab_shown
-                        && tab
-                            .root
-                            .as_ref()
-                            .is_some_and(|root| root.contains_leaf(&pane_entity)));
+                let pane_shown = tab_shown || pane.detached.is_some();
                 for terminal in pane.terminals() {
                     visit(terminal.entity_id().as_u64(), pane_shown);
                 }
@@ -249,6 +265,14 @@ impl PaneFlowApp {
         if is_waiting(Some(&recorded), cx) && cx.global_mut::<ForkResume>().resumed(&recorded) {
             persist_waiting(cx);
         }
+    }
+
+    pub(crate) fn fork_agent_session_changed(
+        &mut self,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        agent_session_changed(terminal, cx);
     }
 
     pub(crate) fn fork_release_shown(&mut self, cx: &mut Context<Self>) {
@@ -323,8 +347,10 @@ mod tests {
 
     use super::*;
     use crate::app::detached_panes::DetachedPanePlacement;
-    use crate::layout::LayoutTree;
+    use crate::layout::{LayoutTree, SplitDirection};
     use crate::pane::{Pane, PaneSurface};
+    use crate::terminal::TerminalEvent;
+    use crate::terminal::view::conversation::AgentSessionSignal;
     use crate::workspace::Tab;
 
     const FIRST_ID: &str = "3922faec-860a-47b1-8f2d-e6b9488c467c";
@@ -541,5 +567,103 @@ mod tests {
             "a detached pane counts as shown"
         );
         assert!(!cx.update(|_, cx| tab_is_shown(&workspaces, Some(0), u64::MAX, cx)));
+    }
+
+    #[gpui::test]
+    fn a_pane_hidden_by_zoom_counts_as_shown_with_its_tab(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (zoomed, hidden, other_tab) = (terminal(cx), terminal(cx), terminal(cx));
+        let zoomed_pane = cx.new(|cx| Pane::new(zoomed.clone(), 1, cx));
+        let hidden_pane = cx.new(|cx| Pane::new(hidden.clone(), 1, cx));
+        let other_tab_pane = cx.new(|cx| Pane::new(other_tab.clone(), 1, cx));
+        let mut full_layout = LayoutTree::Leaf(zoomed_pane.clone());
+        full_layout.split_first_leaf(SplitDirection::Horizontal, hidden_pane);
+        let mut workspace = Workspace::with_id(1, "first", zoomed_pane);
+        workspace.active_tab_mut().saved_layout = Some(full_layout);
+        assert!(workspace.active_tab().is_zoomed());
+        assert!(workspace.open_tab(Tab::new("other", Some(LayoutTree::Leaf(other_tab_pane)))));
+        workspace.set_active_tab(0);
+        let workspaces = vec![workspace];
+        let surfaces = [&zoomed, &hidden, &other_tab].map(|view| view.entity_id().as_u64());
+        let shown = |idx: Option<usize>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| surfaces.map(|surface| tab_is_shown(&workspaces, idx, surface, cx)))
+        };
+
+        assert_eq!(
+            shown(Some(0), cx),
+            [true, true, false],
+            "a pane behind the zoomed one opens with its tab"
+        );
+        assert_eq!(shown(None, cx), [false; 3]);
+    }
+
+    #[test]
+    fn a_live_start_of_a_waiting_conversation_takes_it_off_the_list() {
+        let mut resume = ForkResume::load(None);
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        resume.park(1, first.clone());
+        resume.park(2, second.clone());
+        assert!(
+            !resume.agent_session_changed(Some(&first), false),
+            "recording a conversation is not running it"
+        );
+        assert!(resume.is_waiting(&first));
+        assert!(!resume.agent_session_changed(None, true));
+        assert!(resume.agent_session_changed(Some(&first), true));
+        assert!(!resume.is_waiting(&first));
+        assert!(!resume.agent_session_changed(Some(&first), true));
+        assert!(resume.is_waiting(&second));
+        assert_eq!(
+            resume.take_shown(|_| true),
+            vec![1, 2],
+            "its parked pane stays parked, for the live-owner check to mark"
+        );
+    }
+
+    #[gpui::test]
+    fn only_a_live_start_not_a_restore_takes_a_conversation_off_the_list(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let waiting = claude(FIRST_ID);
+        let mut resume = ForkResume::load(None);
+        resume.park(1, waiting.clone());
+        cx.update(|cx| cx.set_global(resume));
+        let terminal = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| cx.new(|cx| TerminalView::display_only_for_test(1, cx)))
+        };
+        let (restored, started) = (terminal(cx), terminal(cx));
+        let _subscriptions = [&restored, &started].map(|view| {
+            cx.update(|cx| {
+                cx.subscribe(view, |view, event: &TerminalEvent, cx| {
+                    if matches!(event, TerminalEvent::AgentSessionChanged) {
+                        agent_session_changed(&view, cx);
+                    }
+                })
+            })
+        });
+        let still_waiting =
+            |cx: &mut gpui::TestAppContext| cx.update(|cx| is_waiting(Some(&waiting), cx));
+
+        restored.update(cx, |view, _| {
+            view.restore_agent_session(Some(waiting.clone()), true);
+        });
+        cx.run_until_parked();
+        assert!(still_waiting(cx), "a restore records it without running it");
+
+        started.update(cx, |view, cx| {
+            view.apply_agent_session_signal(
+                AgentSessionSignal::Started {
+                    runtime: "com.anthropic.claude-code",
+                    id: FIRST_ID,
+                    cwd: Some("/repo"),
+                    has_transcript: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(!still_waiting(cx), "another pane runs it live");
     }
 }
