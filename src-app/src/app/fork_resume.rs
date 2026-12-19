@@ -171,6 +171,13 @@ pub(crate) fn is_waiting(recorded: Option<&AgentSessionRef>, cx: &App) -> bool {
     })
 }
 
+pub(crate) fn parkable_conversation(view: &TerminalView) -> Option<AgentSessionRef> {
+    if view.conversation_is_live() || view.terminal.input_sent() {
+        return None;
+    }
+    view.agent_session().cloned()
+}
+
 pub(crate) fn agent_session_changed(terminal: &Entity<TerminalView>, cx: &mut App) {
     let view = terminal.read(cx);
     let (recorded, live) = (view.agent_session().cloned(), view.conversation_is_live());
@@ -245,7 +252,7 @@ impl PaneFlowApp {
         {
             return false;
         }
-        let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
+        let Some(recorded) = parkable_conversation(terminal.read(cx)) else {
             return false;
         };
         if cx.global_mut::<ForkResume>().park(surface, recorded) {
@@ -665,5 +672,49 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(!still_waiting(cx), "another pane runs it live");
+    }
+
+    #[gpui::test]
+    fn a_live_or_typed_into_pane_is_never_parked(cx: &mut gpui::TestAppContext) {
+        let recorded = claude(FIRST_ID);
+        let terminal = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| cx.new(|cx| TerminalView::display_only_for_test(1, cx)))
+        };
+        let (settling, typed_into, running) = (terminal(cx), terminal(cx), terminal(cx));
+        for view in [&settling, &typed_into, &running] {
+            view.update(cx, |view, _| {
+                view.restore_agent_session(Some(recorded.clone()), true);
+            });
+        }
+        typed_into.update(cx, |view, _| {
+            view.terminal.write_to_pty(b"claude".to_vec());
+        });
+        running.update(cx, |view, cx| {
+            view.apply_agent_session_signal(
+                AgentSessionSignal::Started {
+                    runtime: "com.anthropic.claude-code",
+                    id: SECOND_ID,
+                    cwd: Some("/repo"),
+                    has_transcript: true,
+                },
+                cx,
+            );
+        });
+        cx.update(|cx| {
+            assert_eq!(
+                parkable_conversation(settling.read(cx)),
+                Some(recorded.clone())
+            );
+            assert_eq!(
+                parkable_conversation(typed_into.read(cx)),
+                None,
+                "typed input turns the resume into an offer, so nothing waits"
+            );
+            assert_eq!(
+                parkable_conversation(running.read(cx)),
+                None,
+                "a conversation that runs live is never listed"
+            );
+        });
     }
 }
