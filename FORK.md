@@ -199,6 +199,16 @@ Base tag: v0.20.0
 
 `paneflow-ai-hook::integration hand_typed_claude_events_use_the_host_protocol` has an upstream `elapsed < 500 ms` check (allowlisted in `scripts/wallclock-allowlist.txt`) and flakes under load on this Mac. The ci profile fails on the flake, so rerun the crate alone: `cargo nextest run -p paneflow-ai-hook --locked --profile ci`. It passes alone.
 
+Under heavy load these upstream tests fail too. None of them is fork code. The text-diff and timing tests are allowlisted; the worker tests are not, but their failure is a timing race.
+
+- **`paneflow-ai-hook` `unix_reporter_script_passes_the_same_event_contract`:** an 800 ms budget.
+- **`paneflow-textdiff` `ten_thousand_cjk_chars_compare_under_fifty_milliseconds`, `range_changed_over_a_thousand_blocks_stays_under_fifty_microseconds` and `refreshing_a_hundred_line_block_in_a_large_document_stays_under_five_milliseconds`:** debug-build budgets that upstream multiplies by four when `CI` is set. Run them as CI does with `CI=1 cargo nextest run -p paneflow-textdiff --locked --profile ci`.
+- **`paneflow-serve` `worker::tests::a_sweep_broadcasts_the_snapshot_only_when_its_content_changed` and `one_sweep_counts_one_sweep_and_one_snapshot_broadcast_in_worker_status`:** they race the worker's 2 s background sweep when a test takes longer than that.
+- **`paneflow-serve::worker_lifecycle` `the_worker_owns_the_home_reduces_for_controllers_and_rebuilds_after_a_restart`:** a 2 s rebuild budget.
+- **`paneflow-app::cli_controller` `the_cli_renders_the_same_session_projection_as_the_app_and_survives_a_worker_restart`:** a 3 s budget.
+
+Rerun the failing crate alone once the load drops: `uptime` shows it.
+
 ## Troubleshooting
 
 If the dots are missing, check `TMPDIR` and `ZTS_STATE_DIR` in PaneFlow's environment. PaneFlow's worker and the Claude processes must see the same state folder.
