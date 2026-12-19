@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use gpui::{App, AppContext as _, Context, Entity, Global};
 use paneflow_config::schema::AgentSessionRef;
 use paneflow_fork::Dot;
+use serde::{Deserialize, Serialize};
 
 use crate::PaneFlowApp;
 use crate::agent_launcher::TerminalAgent;
@@ -16,7 +17,9 @@ use crate::terminal::TerminalView;
 use crate::terminal::view::conversation::ConversationBanner;
 use crate::workspace::Workspace;
 
-const WAITING_FILE_CAP: u64 = 1024 * 1024;
+const FORK_FILE_CAP: u64 = 1024 * 1024;
+const CARRIED_CAP: usize = 1000;
+const CARRIED_VERSION: u32 = 1;
 
 pub(crate) const FORK_WAITING_KEY_BAND: u32 = 0x4000_0000;
 
@@ -26,14 +29,23 @@ struct WriteOrder {
     writing: Mutex<()>,
 }
 
-pub(crate) struct WaitingSnapshot {
+pub(crate) struct FileSnapshot {
     path: PathBuf,
     text: String,
     generation: u64,
     order: Arc<WriteOrder>,
 }
 
-impl WaitingSnapshot {
+impl FileSnapshot {
+    fn issue(path: PathBuf, text: String, order: &Arc<WriteOrder>) -> Self {
+        Self {
+            path,
+            text,
+            generation: order.issued.fetch_add(1, Ordering::SeqCst) + 1,
+            order: Arc::clone(order),
+        }
+    }
+
     pub(crate) fn write(&self) -> io::Result<bool> {
         let _writing = self
             .order
@@ -48,6 +60,18 @@ impl WaitingSnapshot {
     }
 }
 
+#[derive(Serialize)]
+struct CarriedOut<'a> {
+    version: u32,
+    carried: BTreeMap<&'a str, &'static str>,
+}
+
+#[derive(Deserialize)]
+struct CarriedIn {
+    #[serde(default)]
+    carried: BTreeMap<String, String>,
+}
+
 fn same_conversation(one: &AgentSessionRef, other: &AgentSessionRef) -> bool {
     one.runtime == other.runtime
         && one.id == other.id
@@ -60,8 +84,12 @@ pub(crate) struct ForkResume {
     parked: HashMap<u64, AgentSessionRef>,
     path: Option<PathBuf>,
     last_dots: HashMap<String, Dot>,
+    carried: HashMap<String, Dot>,
+    carried_path: Option<PathBuf>,
     remembered: HashMap<u64, AgentSessionRef>,
+    resumed: HashMap<u64, bool>,
     order: Arc<WriteOrder>,
+    carried_order: Arc<WriteOrder>,
 }
 
 impl Global for ForkResume {}
@@ -72,10 +100,13 @@ impl ForkResume {
             return Self::default();
         };
         let path = waiting_path_in(home);
+        let carried_path = carried_path_in(home);
         Self {
             waiting: read_waiting(&path),
             last_dots: paneflow_fork::read_last_dots(&paneflow_fork::last_dots_path_in(home)),
+            carried: read_carried(&carried_path),
             path: Some(path),
+            carried_path: Some(carried_path),
             ..Self::default()
         }
     }
@@ -157,14 +188,87 @@ impl ForkResume {
         self.last_dots.get(id).copied()
     }
 
-    pub(crate) fn snapshot(&self) -> Option<WaitingSnapshot> {
+    pub(crate) fn saved_dot(&self, id: &str) -> Option<Dot> {
+        match self.last_dot(id) {
+            None | Some(Dot::New) => self.carried.get(id).copied().or(self.last_dot(id)),
+            saved => saved,
+        }
+    }
+
+    fn carry(&mut self, id: &str, dot: Dot) -> bool {
+        if self.carried.get(id) == Some(&dot) {
+            return false;
+        }
+        self.carried.insert(id.to_string(), dot);
+        while self.carried.len() > CARRIED_CAP {
+            let Some(dropped) = self
+                .carried
+                .keys()
+                .filter(|held| held.as_str() != id)
+                .min()
+                .cloned()
+            else {
+                break;
+            };
+            self.carried.remove(&dropped);
+        }
+        true
+    }
+
+    fn uncarry(&mut self, id: &str) -> bool {
+        self.carried.remove(id).is_some()
+    }
+
+    pub(crate) fn retain_carried(&mut self, recorded: &[AgentSessionRef]) -> bool {
+        let before = self.carried.len();
+        self.carried
+            .retain(|id, _| recorded.iter().any(|recorded| &recorded.id == id));
+        self.carried.len() != before
+    }
+
+    fn settle(&mut self, upkeep: &Upkeep) -> bool {
+        for surface in &upkeep.seen {
+            self.resumed.insert(*surface, true);
+        }
+        for surface in &upkeep.halted {
+            self.resumed.remove(surface);
+            self.remembered.remove(surface);
+        }
+        let mut uncarried = false;
+        for surface in &upkeep.ended {
+            uncarried |= self.release(*surface);
+        }
+        uncarried
+    }
+
+    fn release(&mut self, surface: u64) -> bool {
+        self.resumed.remove(&surface);
+        let Some(recorded) = self.remembered.remove(&surface) else {
+            return false;
+        };
+        let held_elsewhere = self
+            .remembered
+            .values()
+            .any(|other| other.id == recorded.id);
+        !held_elsewhere && self.uncarry(&recorded.id)
+    }
+
+    pub(crate) fn snapshot(&self) -> Option<FileSnapshot> {
         let path = self.path.clone()?;
-        Some(WaitingSnapshot {
+        Some(FileSnapshot::issue(
             path,
-            text: encode_waiting(&self.waiting),
-            generation: self.order.issued.fetch_add(1, Ordering::SeqCst) + 1,
-            order: Arc::clone(&self.order),
-        })
+            encode_waiting(&self.waiting),
+            &self.order,
+        ))
+    }
+
+    pub(crate) fn carried_snapshot(&self) -> Option<FileSnapshot> {
+        let path = self.carried_path.clone()?;
+        Some(FileSnapshot::issue(
+            path,
+            encode_carried(&self.carried),
+            &self.carried_order,
+        ))
     }
 }
 
@@ -188,6 +292,22 @@ pub(crate) fn remembered_session(
     )
 }
 
+fn resumed_outlasts(live: &AgentSession, remembered: &AgentSession, seen: bool) -> bool {
+    live.state != AgentState::Errored
+        && match live.fork_dot {
+            None | Some(Dot::New) => true,
+            dot => !seen && dot == remembered.fork_dot,
+        }
+}
+
+fn standing_in<'a>(ws: &'a Workspace, live: &AgentSession) -> Option<&'a AgentSession> {
+    ws.fork_waiting.values().find(|remembered| {
+        remembered.fork_resumed
+            && remembered.surface_id == live.surface_id
+            && resumed_outlasts(live, remembered, false)
+    })
+}
+
 fn shadowed_by_live(ws: &Workspace, remembered: &AgentSession) -> bool {
     ws.agent_sessions
         .values()
@@ -197,7 +317,7 @@ fn shadowed_by_live(ws: &Workspace, remembered: &AgentSession) -> bool {
 pub(crate) fn keyed_sidebar_sessions(ws: &Workspace) -> impl Iterator<Item = (u32, &AgentSession)> {
     ws.agent_sessions
         .iter()
-        .map(|(key, session)| (*key, session))
+        .map(move |(key, live)| (*key, standing_in(ws, live).unwrap_or(live)))
         .chain(
             ws.fork_waiting
                 .iter()
@@ -215,11 +335,13 @@ pub(crate) fn has_sidebar_sessions(ws: &Workspace) -> bool {
 }
 
 pub(crate) fn sidebar_session(ws: &Workspace, key: u32) -> Option<&AgentSession> {
-    ws.agent_sessions.get(&key).or_else(|| {
-        ws.fork_waiting
+    match ws.agent_sessions.get(&key) {
+        Some(live) => Some(standing_in(ws, live).unwrap_or(live)),
+        None => ws
+            .fork_waiting
             .get(&key)
-            .filter(|remembered| !shadowed_by_live(ws, remembered))
-    })
+            .filter(|remembered| !shadowed_by_live(ws, remembered)),
+    }
 }
 
 pub(crate) fn is_remembered_candidate(
@@ -235,7 +357,7 @@ pub(crate) fn is_remembered_candidate(
 pub(crate) fn remember_parked(workspaces: &mut [Workspace], surface: u64, cx: &mut App) -> bool {
     let Some((recorded, dot)) = cx.try_global::<ForkResume>().and_then(|resume| {
         let recorded = resume.parked.get(&surface)?;
-        Some((recorded.clone(), resume.last_dot(&recorded.id)))
+        Some((recorded.clone(), resume.saved_dot(&recorded.id)))
     }) else {
         return false;
     };
@@ -256,78 +378,226 @@ pub(crate) fn remember_parked(workspaces: &mut [Workspace], surface: u64, cx: &m
     true
 }
 
-fn remembered_stands(
-    workspace: &Workspace,
-    live: &HashSet<u64>,
-    surface: u64,
-    recorded: &HashMap<u64, AgentSessionRef>,
-    cx: &App,
-) -> bool {
-    if live.contains(&surface) {
-        return false;
-    }
-    let Some(terminal) = find_terminal_by_surface_id(std::slice::from_ref(workspace), surface, cx)
-    else {
-        return false;
-    };
-    let view = terminal.read(cx);
-    !matches!(
-        view.conversation_banner(),
+fn resume_ended(banner: Option<&ConversationBanner>) -> bool {
+    matches!(
+        banner,
         Some(
             ConversationBanner::ResumeFailed { .. }
                 | ConversationBanner::FolderMissing { .. }
                 | ConversationBanner::OfferResume
         )
-    ) && recorded
+    )
+}
+
+pub(crate) fn mark_resumed(
+    workspaces: &mut [Workspace],
+    terminal: &Entity<TerminalView>,
+    cx: &mut App,
+) -> bool {
+    let Some(resume) = cx.try_global::<ForkResume>() else {
+        return false;
+    };
+    let surface = terminal.entity_id().as_u64();
+    let view = terminal.read(cx);
+    let recorded = view.agent_session().cloned();
+    let kept = recorded
+        .as_ref()
+        .filter(|_| {
+            !resume_ended(view.conversation_banner())
+                && !matches!(
+                    view.conversation_banner(),
+                    Some(ConversationBanner::SharedFolder { .. })
+                )
+        })
+        .and_then(|recorded| {
+            let dot = resume
+                .saved_dot(&recorded.id)
+                .filter(|dot| *dot != Dot::New)?;
+            let mut session = remembered_session(recorded, Some(dot), surface)?;
+            session.fork_resumed = true;
+            Some((recorded.clone(), dot, session))
+        });
+    let home = workspaces.iter().position(|workspace| {
+        find_terminal_by_surface_id(std::slice::from_ref(workspace), surface, cx).is_some()
+    });
+    if let (Some((recorded, dot, session)), Some(home)) = (kept, home) {
+        workspaces[home]
+            .fork_waiting
+            .insert(fork_waiting_key(surface), session);
+        let resume = cx.global_mut::<ForkResume>();
+        resume.resumed.insert(surface, false);
+        let carried = resume.carry(&recorded.id, dot);
+        resume.remembered.insert(surface, recorded);
+        if carried {
+            persist_carried(cx);
+        }
+        return true;
+    }
+    let mut changed = false;
+    for workspace in workspaces.iter_mut() {
+        let before = workspace.fork_waiting.len();
+        workspace
+            .fork_waiting
+            .retain(|_, remembered| remembered.surface_id != Some(surface));
+        changed |= workspace.fork_waiting.len() != before;
+    }
+    let resume = cx.global_mut::<ForkResume>();
+    let mut uncarried = resume.release(surface);
+    if let Some(recorded) = &recorded {
+        uncarried |= resume.uncarry(&recorded.id);
+    }
+    if uncarried {
+        persist_carried(cx);
+    }
+    changed || uncarried
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    Stands,
+    Seen,
+    Ends,
+    Halted,
+}
+
+fn remembered_standing(
+    workspace: &Workspace,
+    remembered: &AgentSession,
+    surface: u64,
+    recorded: &HashMap<u64, AgentSessionRef>,
+    seen: bool,
+    cx: &App,
+) -> Standing {
+    let lives: Vec<&AgentSession> = workspace
+        .agent_sessions
+        .values()
+        .filter(|live| live.surface_id == Some(surface))
+        .collect();
+    if !lives.is_empty() && !remembered.fork_resumed {
+        return Standing::Ends;
+    }
+    let Some(terminal) = find_terminal_by_surface_id(std::slice::from_ref(workspace), surface, cx)
+    else {
+        return Standing::Ends;
+    };
+    let view = terminal.read(cx);
+    let same = recorded
         .get(&surface)
-        .is_some_and(|recorded| view.agent_session() == Some(recorded))
+        .zip(view.agent_session())
+        .is_some_and(|(remembered, now)| same_conversation(remembered, now));
+    if resume_ended(view.conversation_banner()) || !same {
+        return Standing::Ends;
+    }
+    if !remembered.fork_resumed {
+        return Standing::Stands;
+    }
+    if lives.is_empty() {
+        return if seen {
+            Standing::Halted
+        } else {
+            Standing::Stands
+        };
+    }
+    if !lives
+        .iter()
+        .all(|live| resumed_outlasts(live, remembered, seen))
+    {
+        return Standing::Ends;
+    }
+    let reset = lives
+        .iter()
+        .any(|live| matches!(live.fork_dot, None | Some(Dot::New)));
+    if reset && !seen {
+        Standing::Seen
+    } else {
+        Standing::Stands
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Upkeep {
+    pub(crate) ended: Vec<u64>,
+    pub(crate) halted: Vec<u64>,
+    pub(crate) seen: Vec<u64>,
 }
 
 pub(crate) fn forget_ended(
     workspaces: &mut [Workspace],
     recorded: &HashMap<u64, AgentSessionRef>,
+    resumed: &HashMap<u64, bool>,
     cx: &App,
-) -> Vec<u64> {
-    let mut ended = Vec::new();
+) -> Upkeep {
+    let mut upkeep = Upkeep::default();
     for workspace in workspaces {
         if workspace.fork_waiting.is_empty() {
             continue;
         }
-        let live: HashSet<u64> = workspace
-            .agent_sessions
-            .values()
-            .filter_map(|session| session.surface_id)
-            .collect();
-        let over: Vec<(u32, u64)> = workspace
+        let standings: Vec<(u32, u64, Standing)> = workspace
             .fork_waiting
             .iter()
-            .filter_map(|(key, session)| {
-                let surface = session.surface_id?;
-                (!remembered_stands(workspace, &live, surface, recorded, cx))
-                    .then_some((*key, surface))
+            .filter_map(|(key, remembered)| {
+                let surface = remembered.surface_id?;
+                let seen = resumed.get(&surface).copied().unwrap_or(false);
+                let standing =
+                    remembered_standing(workspace, remembered, surface, recorded, seen, cx);
+                Some((*key, surface, standing))
             })
             .collect();
-        for (key, surface) in over {
-            workspace.fork_waiting.remove(&key);
-            ended.push(surface);
+        for (key, surface, standing) in standings {
+            match standing {
+                Standing::Stands => {}
+                Standing::Seen => upkeep.seen.push(surface),
+                Standing::Ends => {
+                    workspace.fork_waiting.remove(&key);
+                    upkeep.ended.push(surface);
+                }
+                Standing::Halted => {
+                    workspace.fork_waiting.remove(&key);
+                    upkeep.halted.push(surface);
+                }
+            }
         }
     }
-    ended
+    upkeep
+}
+
+pub(crate) fn settle_remembered(workspaces: &mut [Workspace], cx: &mut App) -> bool {
+    let Some(resume) = cx.try_global::<ForkResume>() else {
+        return false;
+    };
+    let upkeep = forget_ended(workspaces, &resume.remembered, &resume.resumed, &*cx);
+    if upkeep == Upkeep::default() {
+        return false;
+    }
+    if cx.global_mut::<ForkResume>().settle(&upkeep) {
+        persist_carried(cx);
+    }
+    !upkeep.ended.is_empty() || !upkeep.halted.is_empty()
 }
 
 pub(crate) fn waiting_path_in(home: &Path) -> PathBuf {
     home.join("fork").join("waiting.json")
 }
 
-pub(crate) fn read_waiting(path: &Path) -> Vec<AgentSessionRef> {
-    let text = match paneflow_home::read_regular_string_capped(path, WAITING_FILE_CAP) {
-        Ok(text) => text,
+pub(crate) fn carried_path_in(home: &Path) -> PathBuf {
+    home.join("fork").join("carried.json")
+}
+
+fn read_fork_file(path: &Path) -> Option<String> {
+    match paneflow_home::read_regular_string_capped(path, FORK_FILE_CAP) {
+        Ok(text) => Some(text),
         Err(error) => {
             if error.kind() != io::ErrorKind::NotFound {
                 log::warn!("paneflow-fork: cannot read {}: {error}", path.display());
             }
-            return Vec::new();
+            None
         }
+    }
+}
+
+pub(crate) fn read_waiting(path: &Path) -> Vec<AgentSessionRef> {
+    let Some(text) = read_fork_file(path) else {
+        return Vec::new();
     };
     serde_json::from_str(&text).unwrap_or_else(|error| {
         log::warn!("paneflow-fork: ignoring {}: {error}", path.display());
@@ -337,6 +607,35 @@ pub(crate) fn read_waiting(path: &Path) -> Vec<AgentSessionRef> {
 
 pub(crate) fn encode_waiting(waiting: &[AgentSessionRef]) -> String {
     serde_json::to_string_pretty(waiting).unwrap_or_else(|_| "[]".to_string())
+}
+
+pub(crate) fn read_carried(path: &Path) -> HashMap<String, Dot> {
+    let Some(text) = read_fork_file(path) else {
+        return HashMap::new();
+    };
+    match serde_json::from_str::<CarriedIn>(&text) {
+        Ok(file) => file
+            .carried
+            .into_iter()
+            .filter_map(|(id, word)| Dot::parse(&word).map(|dot| (id, dot)))
+            .take(CARRIED_CAP)
+            .collect(),
+        Err(error) => {
+            log::warn!("paneflow-fork: ignoring {}: {error}", path.display());
+            HashMap::new()
+        }
+    }
+}
+
+pub(crate) fn encode_carried(carried: &HashMap<String, Dot>) -> String {
+    let file = CarriedOut {
+        version: CARRIED_VERSION,
+        carried: carried
+            .iter()
+            .map(|(id, dot)| (id.as_str(), dot.wire()))
+            .collect(),
+    };
+    serde_json::to_string(&file).unwrap_or_default()
 }
 
 pub(crate) fn is_waiting(recorded: Option<&AgentSessionRef>, cx: &App) -> bool {
@@ -401,7 +700,15 @@ pub(crate) fn tab_is_shown(
 }
 
 fn persist_waiting(cx: &mut App) {
-    let Some(snapshot) = cx.try_global::<ForkResume>().and_then(ForkResume::snapshot) else {
+    persist_with(cx, ForkResume::snapshot);
+}
+
+fn persist_carried(cx: &mut App) {
+    persist_with(cx, ForkResume::carried_snapshot);
+}
+
+fn persist_with(cx: &mut App, snapshot: impl FnOnce(&ForkResume) -> Option<FileSnapshot>) {
+    let Some(snapshot) = cx.try_global::<ForkResume>().and_then(snapshot) else {
         return;
     };
     cx.background_spawn(smol::unblock(move || {
@@ -499,14 +806,20 @@ pub(crate) fn rearms_on_reattach(view: &TerminalView, cx: &mut App) -> bool {
     let Some(recorded) = view.agent_session().cloned() else {
         return false;
     };
-    if !is_waiting(Some(&recorded), cx) {
-        return false;
+    if is_waiting(Some(&recorded), cx) {
+        if view.terminal.detected_agent.is_none() {
+            return true;
+        }
+        unlist(&recorded, cx);
     }
-    if view.terminal.detected_agent.is_none() {
-        return true;
-    }
-    unlist(&recorded, cx);
+    uncarry(&recorded, cx);
     false
+}
+
+fn uncarry(recorded: &AgentSessionRef, cx: &mut App) {
+    if cx.has_global::<ForkResume>() && cx.global_mut::<ForkResume>().uncarry(&recorded.id) {
+        persist_carried(cx);
+    }
 }
 
 impl PaneFlowApp {
@@ -534,18 +847,17 @@ impl PaneFlowApp {
     }
 
     fn fork_forget_ended(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(resume) = cx.try_global::<ForkResume>() else {
-            return false;
-        };
-        let ended = forget_ended(&mut self.workspaces, &resume.remembered, cx);
-        if ended.is_empty() {
-            return false;
+        settle_remembered(&mut self.workspaces, cx)
+    }
+
+    pub(crate) fn fork_mark_resumed(
+        &mut self,
+        terminal: &Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        if mark_resumed(&mut self.workspaces, terminal, cx) {
+            cx.notify();
         }
-        let resume = cx.global_mut::<ForkResume>();
-        for surface in &ended {
-            resume.remembered.remove(surface);
-        }
-        true
     }
 
     pub(crate) fn fork_conversation_resumed(
@@ -639,8 +951,16 @@ impl PaneFlowApp {
                 }
             }
         }
-        if cx.global_mut::<ForkResume>().retain_recorded(&recorded) {
+        let resume = cx.global_mut::<ForkResume>();
+        let (unlisted, uncarried) = (
+            resume.retain_recorded(&recorded),
+            resume.retain_carried(&recorded),
+        );
+        if unlisted {
             persist_waiting(cx);
+        }
+        if uncarried {
+            persist_carried(cx);
         }
     }
 }
@@ -1501,7 +1821,7 @@ mod tests {
         remembered_on(&mut workspaces[0], surface, Dot::Done);
         let recorded = HashMap::from([(surface, claude(FIRST_ID))]);
         let ended = |workspaces: &mut Vec<Workspace>, cx: &mut VisualTestContext| {
-            cx.update(|_, cx| forget_ended(workspaces, &recorded, cx))
+            cx.update(|_, cx| forget_ended(workspaces, &recorded, &HashMap::new(), cx).ended)
         };
 
         let mut resume = ForkResume::load(None);
@@ -1538,7 +1858,7 @@ mod tests {
         remembered_on(&mut workspaces[0], surface, Dot::Waiting);
         let recorded = HashMap::from([(surface, claude(FIRST_ID))]);
         assert!(
-            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx))
+            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, &HashMap::new(), cx).ended)
                 .is_empty()
         );
 
@@ -1552,7 +1872,7 @@ mod tests {
             );
         });
         assert_eq!(
-            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx)),
+            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, &HashMap::new(), cx).ended),
             vec![surface],
             "an offer no longer resumes when the tab is opened"
         );
@@ -1585,7 +1905,8 @@ mod tests {
         hidden_twin.update(cx, |view, _| {
             view.restore_agent_session(Some(claude(FIRST_ID)), true);
         });
-        let mut ended = cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, cx));
+        let mut ended =
+            cx.update(|_, cx| forget_ended(&mut workspaces, &recorded, &HashMap::new(), cx).ended);
         ended.sort_unstable();
         let mut expected = vec![changed, u64::MAX];
         expected.sort_unstable();
@@ -1594,6 +1915,642 @@ mod tests {
             workspaces[0]
                 .fork_waiting
                 .contains_key(&fork_waiting_key(untouched))
+        );
+    }
+
+    #[test]
+    fn carried_statuses_round_trip_through_their_file() {
+        let home = tempfile::tempdir().expect("home");
+        let path = carried_path_in(home.path());
+        assert_eq!(path, home.path().join("fork").join("carried.json"));
+        let carried = HashMap::from([
+            (FIRST_ID.to_string(), Dot::Waiting),
+            (SECOND_ID.to_string(), Dot::Background),
+        ]);
+        let text = encode_carried(&carried);
+        let value: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["carried"].as_object().map(|held| held.len()), Some(2));
+        assert_eq!(value["carried"][FIRST_ID], "waiting");
+        assert_eq!(value["carried"][SECOND_ID], "background");
+        paneflow_home::write_atomically(&path, text.as_bytes()).expect("carried.json");
+        assert_eq!(read_carried(&path), carried);
+
+        let mut resume = ForkResume::load(Some(home.path()));
+        assert_eq!(resume.carried, carried);
+        assert!(resume.uncarry(FIRST_ID));
+        assert!(!resume.uncarry(FIRST_ID));
+        let older = resume.carried_snapshot().expect("a home has a file");
+        assert!(resume.carry(THIRD_ID, Dot::Done));
+        assert!(!resume.carry(THIRD_ID, Dot::Done));
+        let waiting = resume.snapshot().expect("waiting.json");
+        let newer = resume.carried_snapshot().expect("a home has a file");
+        assert!(newer.write().expect("newer write"));
+        assert!(!older.write().expect("older write"));
+        assert!(
+            waiting.write().expect("waiting write"),
+            "the two files keep their own order"
+        );
+        assert_eq!(
+            read_carried(&path),
+            HashMap::from([
+                (SECOND_ID.to_string(), Dot::Background),
+                (THIRD_ID.to_string(), Dot::Done),
+            ])
+        );
+
+        let mut full = ForkResume::load(None);
+        for index in 0..CARRIED_CAP {
+            full.carry(&format!("a{index:04}"), Dot::Done);
+        }
+        assert!(full.carry("z", Dot::Waiting));
+        assert_eq!(full.carried.len(), CARRIED_CAP);
+        assert_eq!(full.carried.get("z"), Some(&Dot::Waiting));
+        std::fs::write(&path, encode_carried(&full.carried)).expect("full file");
+        assert_eq!(read_carried(&path).len(), CARRIED_CAP);
+    }
+
+    #[test]
+    fn a_missing_or_corrupt_carried_file_reads_as_empty() {
+        let home = tempfile::tempdir().expect("home");
+        let path = carried_path_in(home.path());
+        assert!(read_carried(&path).is_empty());
+        std::fs::create_dir_all(path.parent().expect("fork dir")).expect("fork dir");
+        for corrupt in [
+            "",
+            "not json",
+            r#"{"version":1,"carried":["waiting"]}"#,
+            r#"{"version":1,"carried":{"a":5}}"#,
+            r#"{"version":1,"carried":"waiting"}"#,
+        ] {
+            std::fs::write(&path, corrupt).expect("corrupt file");
+            assert!(read_carried(&path).is_empty(), "{corrupt:?}");
+        }
+        std::fs::write(&path, r#"{"version":1,"carried":{"a":"busy","b":"done"}}"#)
+            .expect("unknown word");
+        assert_eq!(
+            read_carried(&path),
+            HashMap::from([("b".to_string(), Dot::Done)]),
+            "an unknown word is skipped"
+        );
+        assert!(
+            ForkResume::load(None).carried_snapshot().is_none(),
+            "no home, no file"
+        );
+    }
+
+    #[test]
+    fn a_carried_status_stands_in_for_a_saved_idle() {
+        let mut resume = ForkResume::load(None);
+        for (last, carried, saved) in [
+            (Some(Dot::New), Some(Dot::Waiting), Some(Dot::Waiting)),
+            (None, Some(Dot::Error), Some(Dot::Error)),
+            (Some(Dot::Done), Some(Dot::Waiting), Some(Dot::Done)),
+            (Some(Dot::New), None, Some(Dot::New)),
+            (None, None, None),
+        ] {
+            resume.last_dots.clear();
+            resume.carried.clear();
+            if let Some(dot) = last {
+                resume.last_dots.insert(FIRST_ID.to_string(), dot);
+            }
+            if let Some(dot) = carried {
+                resume.carried.insert(FIRST_ID.to_string(), dot);
+            }
+            assert_eq!(
+                resume.saved_dot(FIRST_ID),
+                saved,
+                "last {last:?}, carried {carried:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn startup_keeps_only_the_carried_statuses_a_restored_pane_can_use() {
+        let mut resume = ForkResume::load(None);
+        resume.carry(FIRST_ID, Dot::Waiting);
+        resume.carry(SECOND_ID, Dot::Done);
+        assert!(resume.retain_carried(&[claude_in(FIRST_ID, "/elsewhere"), fx("/repo")]));
+        assert_eq!(
+            resume.carried,
+            HashMap::from([(FIRST_ID.to_string(), Dot::Waiting)])
+        );
+        assert!(!resume.retain_carried(&[claude(FIRST_ID)]));
+    }
+
+    fn saved(last: Option<Dot>, carried: Option<Dot>) -> ForkResume {
+        let mut resume = ForkResume::load(None);
+        if let Some(dot) = last {
+            resume.last_dots.insert(FIRST_ID.to_string(), dot);
+        }
+        if let Some(dot) = carried {
+            resume.carried.insert(FIRST_ID.to_string(), dot);
+        }
+        resume
+    }
+
+    type Terminals = [Entity<TerminalView>; 4];
+
+    fn startup(
+        resume: ForkResume,
+        restored: usize,
+        cx: &mut VisualTestContext,
+    ) -> (Terminals, Vec<Workspace>, u64) {
+        cx.executor().allow_parking();
+        cx.update(|_, cx| cx.set_global(resume));
+        let terminals: Terminals =
+            std::array::from_fn(|_| cx.new(|cx| TerminalView::display_only_for_test(1, cx)));
+        terminals[restored].update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        let [shown, shown_twin, hidden, hidden_twin] = &terminals;
+        let workspaces = two_tab_workspace([shown, shown_twin], [hidden, hidden_twin], cx);
+        let surface = terminals[restored].entity_id().as_u64();
+        (terminals, workspaces, surface)
+    }
+
+    fn park_and_remember(
+        workspaces: &mut [Workspace],
+        terminal: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let surface = terminal.entity_id().as_u64();
+        assert!(cx.update(|_, cx| hold_conversation(
+            workspaces,
+            Some(0),
+            surface,
+            terminal,
+            None,
+            cx
+        )));
+        assert!(cx.update(|_, cx| remember_parked(workspaces, surface, cx)));
+    }
+
+    fn show_held_tab(workspaces: &mut [Workspace], surface: u64, cx: &mut VisualTestContext) {
+        workspaces[0].set_active_tab(1);
+        assert!(cx.update(|_, cx| tab_is_shown(workspaces, Some(0), surface, cx)));
+        let released = cx.update(|_, cx| {
+            cx.global_mut::<ForkResume>()
+                .take_shown(|parked| parked == surface)
+        });
+        assert_eq!(released, vec![surface]);
+    }
+
+    fn drain_writes(
+        workspaces: &mut [Workspace],
+        terminal: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let surface = terminal.entity_id().as_u64();
+        cx.update(|_, cx| {
+            assert!(!hold_conversation(
+                workspaces,
+                Some(0),
+                surface,
+                terminal,
+                None,
+                cx
+            ));
+            take_off_the_list(terminal, cx);
+            terminal.update(cx, |view, cx| view.write_conversation_resume(cx));
+            mark_resumed(workspaces, terminal, cx);
+        });
+    }
+
+    fn entry_of(workspaces: &[Workspace], surface: u64) -> Option<&AgentSession> {
+        workspaces[0].fork_waiting.get(&fork_waiting_key(surface))
+    }
+
+    fn carried_now(cx: &mut VisualTestContext) -> HashMap<String, Dot> {
+        cx.update(|_, cx| cx.global::<ForkResume>().carried.clone())
+    }
+
+    fn claude_row(
+        state: &str,
+        foreground: bool,
+        dot: Option<Dot>,
+    ) -> crate::app::host_agents::HostAgentRow {
+        crate::app::host_agents::row_from_snapshot(&serde_json::json!({
+            "session": paneflow_config::schema::SessionId::new().to_string(),
+            "live": true,
+            "activity": {"tool": "claude", "state": state, "source": "hook", "updated_at_ms": 1},
+            "foreground_runtime_id": foreground.then_some("com.anthropic.claude-code"),
+            "fork_dot": dot.map(Dot::wire),
+        }))
+        .expect("row")
+    }
+
+    fn worker_reports(
+        workspaces: &mut [Workspace],
+        surface: u64,
+        row: &crate::app::host_agents::HostAgentRow,
+    ) {
+        crate::app::host_agents::seed_projected_session(
+            &mut workspaces[0].agent_sessions,
+            row,
+            surface,
+            |_| None,
+        );
+    }
+
+    fn settle(workspaces: &mut [Workspace], cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| settle_remembered(workspaces, cx))
+    }
+
+    fn on_surface(workspace: &Workspace, surface: u64) -> Vec<(Option<Dot>, bool)> {
+        sidebar_sessions(workspace)
+            .filter(|session| session.surface_id == Some(surface))
+            .map(|session| (session.fork_dot, session.fork_remembered))
+            .collect()
+    }
+
+    fn resumed_and_seen(surface: u64, cx: &mut VisualTestContext) -> Option<bool> {
+        cx.update(|_, cx| cx.global::<ForkResume>().resumed.get(&surface).copied())
+    }
+
+    #[gpui::test]
+    fn the_tab_shown_at_startup_keeps_its_saved_status_after_its_resume(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        assert!(entry_of(&workspaces, surface).is_none(), "never held");
+
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        let entry = entry_of(&workspaces, surface).expect("the resumed tab keeps its status");
+        assert_eq!(entry.fork_dot, Some(Dot::Waiting));
+        assert!(entry.fork_remembered);
+        assert!(entry.fork_resumed);
+        assert!(workspaces[0].agent_sessions.is_empty());
+        assert_eq!(carried_now(cx).get(FIRST_ID), Some(&Dot::Waiting));
+        assert_eq!(resumed_and_seen(surface, cx), Some(false));
+
+        assert!(!settle(&mut workspaces, cx), "it stands until Claude acts");
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Waiting), true)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_held_tab_keeps_its_badge_after_its_resume(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Done), None), 2, cx);
+        park_and_remember(&mut workspaces, &terminals[2], cx);
+        let held = entry_of(&workspaces, surface).expect("held");
+        assert_eq!(held.fork_dot, Some(Dot::Done));
+        assert!(held.fork_remembered && !held.fork_resumed);
+        assert!(carried_now(cx).is_empty(), "holding carries nothing");
+
+        show_held_tab(&mut workspaces, surface, cx);
+        drain_writes(&mut workspaces, &terminals[2], cx);
+        let entry = entry_of(&workspaces, surface).expect("the entry stays");
+        assert_eq!(entry.fork_dot, Some(Dot::Done));
+        assert!(entry.fork_remembered && entry.fork_resumed);
+        assert_eq!(workspaces[0].fork_waiting.len(), 1);
+        assert_eq!(carried_now(cx).get(FIRST_ID), Some(&Dot::Done));
+        assert!(!settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_some());
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_stays_while_the_live_session_is_idle(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+
+        for dot in [None, Some(Dot::New)] {
+            worker_reports(&mut workspaces, surface, &claude_row("finished", true, dot));
+            assert_eq!(workspaces[0].agent_sessions.len(), 1, "{dot:?}");
+            assert!(!settle(&mut workspaces, cx), "{dot:?}");
+            assert!(entry_of(&workspaces, surface).is_some(), "{dot:?}");
+            assert_eq!(
+                on_surface(&workspaces[0], surface),
+                vec![(Some(Dot::Waiting), true)],
+                "{dot:?}: the remembered Waiting stands in for the idle live session"
+            );
+            assert_eq!(resumed_and_seen(surface, cx), Some(true), "{dot:?}");
+        }
+        cx.update(|_, cx| {
+            let candidates = crate::app::sidebar::agents::agent_candidates(&workspaces, None, cx);
+            assert_eq!(candidates.len(), 1, "one row for the surface");
+            assert!(is_remembered_candidate(&workspaces, &candidates[0]));
+            assert!(
+                crate::app::sidebar::agents::awaiting_agent_surfaces(&workspaces, None, cx)
+                    .is_empty(),
+                "a remembered Needs you never raises attention"
+            );
+            let targets = crate::app::agent_send::workspace_agent_targets(&workspaces, 0, cx);
+            assert_eq!(
+                targets
+                    .iter()
+                    .map(|target| target.surface_id)
+                    .collect::<Vec<_>>(),
+                vec![surface],
+                "the resumed Claude still takes a message"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_ends_when_claude_acts(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("thinking", true, Some(Dot::Working)),
+        );
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(!carried_now(cx).contains_key(FIRST_ID));
+        assert_eq!(resumed_and_seen(surface, cx), None);
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Working), false)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_ends_when_claude_exits_without_acting(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Error), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+        assert_eq!(resumed_and_seen(surface, cx), Some(true));
+
+        terminals[0].update(cx, |view, cx| {
+            view.apply_agent_session_signal(
+                AgentSessionSignal::Ended {
+                    reason: Some("prompt_input_exit"),
+                },
+                cx,
+            );
+        });
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", false, None),
+        );
+        assert!(
+            workspaces[0].agent_sessions.is_empty(),
+            "upstream drops a finished session once Claude leaves the foreground"
+        );
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(carried_now(cx).is_empty());
+        assert!(on_surface(&workspaces[0], surface).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_ends_when_claude_crashes(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Done), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("errored", false, None),
+        );
+        assert_eq!(
+            workspaces[0].agent_sessions.len(),
+            1,
+            "upstream keeps a crashed agent's error"
+        );
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(None, false)],
+            "the crash shows at once"
+        );
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(carried_now(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn stopping_claude_with_paneflow_keeps_its_carried_status(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+
+        terminals[0].update(cx, |view, cx| {
+            view.apply_agent_session_signal(
+                AgentSessionSignal::Ended {
+                    reason: Some("other"),
+                },
+                cx,
+            );
+        });
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", false, None),
+        );
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert_eq!(resumed_and_seen(surface, cx), None);
+        cx.update(|_, cx| {
+            assert_eq!(
+                terminals[0].read(cx).agent_session(),
+                Some(&claude(FIRST_ID)),
+                "a stopped session keeps its conversation for the next start"
+            );
+        });
+        assert_eq!(
+            carried_now(cx).get(FIRST_ID),
+            Some(&Dot::Waiting),
+            "the next start shows it again"
+        );
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_outlasts_the_status_left_from_before_the_restart(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Waiting), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("waiting_for_input", true, Some(Dot::Waiting)),
+        );
+        assert!(
+            !settle(&mut workspaces, cx),
+            "the state file still says waiting"
+        );
+        assert_eq!(resumed_and_seen(surface, cx), Some(false));
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Waiting), true)]
+        );
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+        assert_eq!(resumed_and_seen(surface, cx), Some(true));
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("waiting_for_input", true, Some(Dot::Waiting)),
+        );
+        assert!(
+            settle(&mut workspaces, cx),
+            "a question asked after the resume is live"
+        );
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::Waiting), false)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_saved_idle_shows_the_live_badge_after_the_resume(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::New), None), 2, cx);
+        park_and_remember(&mut workspaces, &terminals[2], cx);
+        assert_eq!(
+            entry_of(&workspaces, surface).and_then(|held| held.fork_dot),
+            Some(Dot::New)
+        );
+        show_held_tab(&mut workspaces, surface, cx);
+        drain_writes(&mut workspaces, &terminals[2], cx);
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(carried_now(cx).is_empty());
+        assert_eq!(resumed_and_seen(surface, cx), None);
+
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert_eq!(
+            on_surface(&workspaces[0], surface),
+            vec![(Some(Dot::New), false)]
+        );
+    }
+
+    #[gpui::test]
+    fn a_resumed_badge_survives_another_cwd(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) = startup(saved(Some(Dot::Done), None), 0, cx);
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        start_live_in(&terminals[0], FIRST_ID, "/elsewhere", cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                terminals[0].read(cx).agent_session(),
+                Some(&claude_in(FIRST_ID, "/elsewhere"))
+            );
+        });
+        worker_reports(
+            &mut workspaces,
+            surface,
+            &claude_row("finished", true, Some(Dot::New)),
+        );
+        assert!(!settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_some());
+        assert_eq!(carried_now(cx).get(FIRST_ID), Some(&Dot::Done));
+    }
+
+    #[gpui::test]
+    fn an_offered_resume_carries_nothing(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) =
+            startup(saved(Some(Dot::New), Some(Dot::Waiting)), 0, cx);
+        terminals[0].update(cx, |view, _| view.terminal.write_to_pty(b"ls".to_vec()));
+        drain_writes(&mut workspaces, &terminals[0], cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                terminals[0].read(cx).conversation_banner(),
+                Some(&ConversationBanner::OfferResume)
+            );
+        });
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(
+            carried_now(cx).is_empty(),
+            "an offer drops the status it carried"
+        );
+        assert_eq!(resumed_and_seen(surface, cx), None);
+    }
+
+    #[gpui::test]
+    fn a_live_owner_elsewhere_carries_nothing(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (terminals, mut workspaces, surface) =
+            startup(saved(Some(Dot::New), Some(Dot::Waiting)), 2, cx);
+        park_and_remember(&mut workspaces, &terminals[2], cx);
+        assert_eq!(
+            entry_of(&workspaces, surface).and_then(|held| held.fork_dot),
+            Some(Dot::Waiting),
+            "a held tab shows the status it carried"
+        );
+        show_held_tab(&mut workspaces, surface, cx);
+        cx.update(|_, cx| {
+            take_off_the_list(&terminals[2], cx);
+            terminals[2].update(cx, |view, cx| {
+                view.mark_conversation_live_owner("pane 1 of other".to_string(), cx);
+            });
+        });
+        assert!(settle(&mut workspaces, cx));
+        assert!(entry_of(&workspaces, surface).is_none());
+        assert!(carried_now(cx).is_empty());
+        assert_eq!(resumed_and_seen(surface, cx), None);
+    }
+
+    #[gpui::test]
+    fn a_kept_session_drops_its_carried_status(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let mut resume = ForkResume::waiting_on(&[claude(SECOND_ID)]);
+        resume.carry(FIRST_ID, Dot::Waiting);
+        resume.carry(SECOND_ID, Dot::Done);
+        cx.update(|_, cx| cx.set_global(resume));
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (kept, waiting) = (terminal(cx), terminal(cx));
+        kept.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        waiting.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(SECOND_ID)), true);
+        });
+        assert!(!kept.update(cx, |view, cx| rearms_on_reattach(view, cx)));
+        assert!(waiting.update(cx, |view, cx| rearms_on_reattach(view, cx)));
+        assert_eq!(
+            carried_now(cx),
+            HashMap::from([(SECOND_ID.to_string(), Dot::Done)]),
+            "a kept session runs its own Claude, so nothing is carried for it"
         );
     }
 }

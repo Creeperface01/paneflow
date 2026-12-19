@@ -280,6 +280,7 @@ impl PaneFlowApp {
                         None => {
                             self.conversation_restore.pop(Some(now));
                             terminal.update(cx, |view, cx| view.write_conversation_resume(cx));
+                            self.fork_mark_resumed(&terminal, cx);
                         }
                     }
                 }

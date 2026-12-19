@@ -39,6 +39,7 @@ const WAITING_OUTLINE_LIGHT: u32 = 0xa16207;
 pub(super) struct Badge {
     pub dot: Dot,
     pub remembered: bool,
+    pub resumed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ impl Badge {
         Self {
             dot,
             remembered: false,
+            resumed: false,
         }
     }
 
@@ -60,15 +62,20 @@ impl Badge {
         Self {
             dot,
             remembered: true,
+            resumed: false,
         }
     }
 
     pub(super) fn of_session(session: &AgentSession) -> Option<Self> {
         session.fork_dot.map(|dot| {
-            if session.fork_remembered {
+            let badge = if session.fork_remembered {
                 Self::remembered(dot)
             } else {
                 Self::live(dot)
+            };
+            Self {
+                resumed: session.fork_resumed,
+                ..badge
             }
         })
     }
@@ -94,6 +101,22 @@ impl Badge {
     pub(super) fn tooltip(self) -> &'static str {
         if !self.remembered {
             return self.dot.tooltip();
+        }
+        if self.resumed {
+            return match self.dot {
+                Dot::Waiting => {
+                    "Needed you before the restart; the question was lost, so ask again"
+                }
+                Dot::Error => "Error before the restart; resumed and waiting for your next message",
+                Dot::Done => "Done before the restart; resumed and waiting for your next message",
+                Dot::Working => {
+                    "Was working when PaneFlow stopped; resumed, tell Claude to continue"
+                }
+                Dot::Background => {
+                    "Was running a background task when PaneFlow stopped; resumed, tell Claude to continue"
+                }
+                Dot::New => Dot::New.tooltip(),
+            };
         }
         match self.dot {
             Dot::Waiting => "Needed you before the restart; resumes when you open this tab",
@@ -154,6 +177,7 @@ pub(super) struct Ranked {
     pub rank: AgentRank,
     pub tool: TerminalAgent,
     pub remembered: bool,
+    pub resumed: bool,
 }
 
 impl Ranked {
@@ -163,6 +187,7 @@ impl Ranked {
             rank,
             tool: session.tool,
             remembered: session.fork_remembered,
+            resumed: session.fork_resumed,
         }
     }
 
@@ -170,6 +195,7 @@ impl Ranked {
         self.dot.map(|dot| Badge {
             dot,
             remembered: self.remembered,
+            resumed: self.resumed,
         })
     }
 }
@@ -496,11 +522,17 @@ mod tests {
             rank,
             tool: TerminalAgent::ClaudeCode,
             remembered: false,
+            resumed: false,
         }
     }
 
     fn word_of(dot: Dot, remembered: bool) -> &'static str {
-        Badge { dot, remembered }.word()
+        Badge {
+            dot,
+            remembered,
+            resumed: false,
+        }
+        .word()
     }
 
     #[test]
@@ -1008,7 +1040,8 @@ mod tests {
                 dot: Some(Dot::Working),
                 rank: AgentRank::Working,
                 tool: TerminalAgent::ClaudeCode,
-                remembered: false
+                remembered: false,
+                resumed: false
             }
         );
     }
@@ -1067,7 +1100,8 @@ mod tests {
                 dot: Some(Dot::Working),
                 rank: AgentRank::Working,
                 tool: TerminalAgent::ClaudeCode,
-                remembered: true
+                remembered: true,
+                resumed: false
             }
         );
     }
@@ -1208,6 +1242,83 @@ mod tests {
                     idle: false
                 }),
             })
+        );
+    }
+
+    #[test]
+    fn a_resumed_badge_says_what_was_lost() {
+        for (dot, tooltip) in [
+            (
+                Dot::Waiting,
+                "Needed you before the restart; the question was lost, so ask again",
+            ),
+            (
+                Dot::Error,
+                "Error before the restart; resumed and waiting for your next message",
+            ),
+            (
+                Dot::Done,
+                "Done before the restart; resumed and waiting for your next message",
+            ),
+            (
+                Dot::Working,
+                "Was working when PaneFlow stopped; resumed, tell Claude to continue",
+            ),
+            (
+                Dot::Background,
+                "Was running a background task when PaneFlow stopped; resumed, tell Claude to continue",
+            ),
+            (Dot::New, Dot::New.tooltip()),
+        ] {
+            let resumed = Badge {
+                dot,
+                remembered: true,
+                resumed: true,
+            };
+            assert_eq!(resumed.tooltip(), tooltip, "{dot:?}");
+        }
+    }
+
+    #[test]
+    fn a_resumed_badge_keeps_its_word_and_outline() {
+        for dot in Dot::ALL {
+            let resumed = Badge {
+                dot,
+                remembered: true,
+                resumed: true,
+            };
+            let remembered = Badge::remembered(dot);
+            assert_eq!(resumed.word(), remembered.word(), "{dot:?}");
+            assert_eq!(resumed.glyph(), remembered.glyph(), "{dot:?}");
+            assert_eq!(resumed.stopped(), remembered.stopped(), "{dot:?}");
+            for ui in [dark(), light()] {
+                assert_eq!(badge_ink(resumed, ui), badge_ink(remembered, ui), "{dot:?}");
+            }
+        }
+        let working = Badge {
+            dot: Dot::Working,
+            remembered: true,
+            resumed: true,
+        };
+        assert_eq!(working.word(), "Stopped");
+        assert!(!Badge::live(Dot::Done).resumed);
+        assert!(!Badge::remembered(Dot::Done).resumed);
+
+        let mut session = remembered_session_of(Dot::Waiting, 4);
+        assert_eq!(
+            Badge::of_session(&session),
+            Some(Badge::remembered(Dot::Waiting))
+        );
+        session.fork_resumed = true;
+        let resumed = Badge {
+            dot: Dot::Waiting,
+            remembered: true,
+            resumed: true,
+        };
+        assert_eq!(Badge::of_session(&session), Some(resumed));
+        assert_eq!(
+            Ranked::of(&session, AgentRank::Blocked).badge(),
+            Some(resumed)
         );
     }
 }
