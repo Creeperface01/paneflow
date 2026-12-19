@@ -1506,19 +1506,9 @@ mod tests {
         });
     }
 
-    fn fork_waiting_on(
-        waiting: &[AgentSessionRef],
-        cx: &mut gpui::TestAppContext,
-    ) -> tempfile::TempDir {
-        let home = tempfile::tempdir().expect("home");
-        paneflow_home::write_atomically(
-            &crate::app::fork_resume::waiting_path_in(home.path()),
-            crate::app::fork_resume::encode_waiting(waiting).as_bytes(),
-        )
-        .expect("waiting.json");
-        let resume = crate::app::fork_resume::ForkResume::load(Some(home.path()));
+    fn fork_waiting_on(waiting: &[AgentSessionRef], cx: &mut gpui::TestAppContext) {
+        let resume = crate::app::fork_resume::ForkResume::waiting_on(waiting);
         cx.update(|cx| cx.set_global(resume));
-        home
     }
 
     #[gpui::test]
@@ -1534,7 +1524,7 @@ mod tests {
             );
         });
 
-        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        fork_waiting_on(waiting.as_slice(), cx);
         let reattached = view(cx);
         let elsewhere = view(cx);
         reattached.update(cx, |view, cx| {
@@ -1556,7 +1546,7 @@ mod tests {
     #[gpui::test]
     fn a_disabled_restore_never_rearms_on_reattach(cx: &mut gpui::TestAppContext) {
         let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
-        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        fork_waiting_on(waiting.as_slice(), cx);
         let view = view(cx);
         view.update(cx, |view, cx| {
             view.restore_agent_session(waiting.clone(), false);
@@ -1570,7 +1560,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let waiting = recorded(CLAUDE, CLAUDE_STARTUP_ID);
-        let _home = fork_waiting_on(waiting.as_slice(), cx);
+        fork_waiting_on(waiting.as_slice(), cx);
         let view = view(cx);
         view.update(cx, |view, cx| {
             view.restore_agent_session(waiting.clone(), true);

@@ -55,15 +55,16 @@ mod tests {
         }
     }
 
-    fn claude_variant() -> Option<Preset> {
+    fn claude_variant() -> Preset {
         let preset = TerminalAgent::ClaudeCode
             .runtime()
             .suggested_presets
-            .first()?;
-        Some(Preset {
+            .first()
+            .expect("Claude Code ships a suggested preset");
+        Preset {
             label: "Claude variant".to_string(),
             source: PresetSource::Agent(AgentLaunch::Preset(TerminalAgent::ClaudeCode, preset)),
-        })
+        }
     }
 
     #[test]
@@ -78,19 +79,17 @@ mod tests {
 
     #[test]
     fn the_builtin_entry_wins_over_a_suggested_preset() {
-        let Some(variant) = claude_variant() else {
-            return;
-        };
-        let presets = [shell(), variant, builtin(TerminalAgent::ClaudeCode)];
+        let presets = [
+            shell(),
+            claude_variant(),
+            builtin(TerminalAgent::ClaudeCode),
+        ];
         assert_eq!(claude_preset_index(&presets), Some(2));
     }
 
     #[test]
     fn another_claude_entry_is_used_when_the_builtin_is_hidden() {
-        let Some(variant) = claude_variant() else {
-            return;
-        };
-        let presets = [shell(), builtin(TerminalAgent::Codex), variant];
+        let presets = [shell(), builtin(TerminalAgent::Codex), claude_variant()];
         assert_eq!(claude_preset_index(&presets), Some(2));
     }
 

@@ -74,6 +74,14 @@ impl ForkResume {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn waiting_on(waiting: &[AgentSessionRef]) -> Self {
+        Self {
+            waiting: waiting.to_vec(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_waiting(&self, recorded: &AgentSessionRef) -> bool {
         self.waiting.contains(recorded)
     }
@@ -1170,12 +1178,9 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         let cx = cx.add_empty_window();
-        let home = tempfile::tempdir().expect("home");
-        let dots = paneflow_fork::LastDots::new();
-        dots.note(FIRST_ID, Dot::Done, 1);
-        paneflow_fork::write_last_dots(&paneflow_fork::last_dots_path_in(home.path()), &dots)
-            .expect("last-dots.json");
-        cx.update(|_, cx| cx.set_global(ForkResume::load(Some(home.path()))));
+        let mut resume = ForkResume::load(None);
+        resume.last_dots.insert(FIRST_ID.to_string(), Dot::Done);
+        cx.update(|_, cx| cx.set_global(resume));
         let terminal =
             |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
         let (shown, shown_twin, hidden, hidden_twin) =
