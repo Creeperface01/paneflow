@@ -415,17 +415,24 @@ fn persist_waiting(cx: &mut App) {
     .detach();
 }
 
+fn own_agent_runs(view: &TerminalView, host_agent: Option<TerminalAgent>) -> bool {
+    view.conversation_is_live()
+        || host_agent.is_some()
+        || (view.terminal.agent_confirmed && view.terminal.detected_agent.is_some())
+}
+
 pub(crate) fn hold_conversation(
     workspaces: &[Workspace],
     shown: Option<usize>,
     surface: u64,
     terminal: &Entity<TerminalView>,
+    host_agent: Option<TerminalAgent>,
     cx: &mut App,
 ) -> bool {
     if !cx.has_global::<ForkResume>() {
         return false;
     }
-    if terminal.read(cx).conversation_is_live() {
+    if own_agent_runs(terminal.read(cx), host_agent) {
         take_off_the_list(terminal, cx);
         terminal.update(cx, |view, _| view.drop_conversation_restore());
         return true;
@@ -489,11 +496,15 @@ impl PaneFlowApp {
         terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> bool {
+        let host_agent = crate::app::host_agents::host_observed_agent(
+            self.host_agents.row(&terminal.read(cx).terminal.session_id),
+        );
         let held = hold_conversation(
             &self.workspaces,
             self.shown_workspace_idx(),
             surface,
             terminal,
+            host_agent,
             cx,
         );
         if held && remember_parked(&mut self.workspaces, surface, cx) {
@@ -627,6 +638,7 @@ mod tests {
     const FIRST_ID: &str = "3922faec-860a-47b1-8f2d-e6b9488c467c";
     const SECOND_ID: &str = "8b0c4f6e-2d1a-4f3b-9c7e-5a6d7e8f9a0b";
     const THIRD_ID: &str = "5d1e9a2b-7c4f-4e8a-b3d6-0f1a2b3c4d5e";
+    const FOURTH_ID: &str = "c2a7e1d4-9b3f-4a6e-8d5c-1f2e3a4b5c6d";
 
     fn claude(id: &str) -> AgentSessionRef {
         AgentSessionRef {
@@ -1101,7 +1113,7 @@ mod tests {
 
         let held = cx.update(|_, cx| {
             let surface = hidden.entity_id().as_u64();
-            hold_conversation(&workspaces, Some(0), surface, &hidden, cx)
+            hold_conversation(&workspaces, Some(0), surface, &hidden, None, cx)
         });
         assert!(
             held,
@@ -1126,7 +1138,7 @@ mod tests {
 
         let held = cx.update(|_, cx| {
             let surface = hidden_other.entity_id().as_u64();
-            hold_conversation(&workspaces, Some(0), surface, &hidden_other, cx)
+            hold_conversation(&workspaces, Some(0), surface, &hidden_other, None, cx)
         });
         assert!(held);
         cx.update(|_, cx| {
@@ -1155,7 +1167,7 @@ mod tests {
         let workspaces = two_tab_workspace([&live_twin, &shown_idle], [&hidden, &hidden_idle], cx);
         let held = cx.update(|_, cx| {
             let surface = hidden.entity_id().as_u64();
-            hold_conversation(&workspaces, Some(0), surface, &hidden, cx)
+            hold_conversation(&workspaces, Some(0), surface, &hidden, None, cx)
         });
         assert!(held);
         cx.update(|_, cx| {
@@ -1190,7 +1202,7 @@ mod tests {
         let hold = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 let surface = view.entity_id().as_u64();
-                hold_conversation(&workspaces, Some(0), surface, view, cx)
+                hold_conversation(&workspaces, Some(0), surface, view, None, cx)
             })
         };
         assert!(!hold(&shown_live, cx), "no global, no change");
@@ -1214,6 +1226,100 @@ mod tests {
         cx.update(|_, cx| {
             let resume = cx.global::<ForkResume>();
             assert!(resume.waiting.is_empty() && resume.parked.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_pane_whose_own_agent_is_seen_running_is_never_typed_into(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (detected, saved_tag, hidden_detected, host_seen) = (
+            claude(FIRST_ID),
+            claude(SECOND_ID),
+            claude(THIRD_ID),
+            claude(FOURTH_ID),
+        );
+        cx.update(|_, cx| {
+            cx.set_global(ForkResume::waiting_on(&[
+                detected.clone(),
+                saved_tag.clone(),
+                hidden_detected.clone(),
+                host_seen.clone(),
+            ]))
+        });
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let views = [terminal(cx), terminal(cx), terminal(cx), terminal(cx)];
+        let [shown_running, shown_restored, hidden_running, hidden_host] = &views;
+        for (view, recorded, agent, confirmed) in [
+            (
+                shown_running,
+                &detected,
+                Some(TerminalAgent::ClaudeCode),
+                true,
+            ),
+            (
+                shown_restored,
+                &saved_tag,
+                Some(TerminalAgent::ClaudeCode),
+                false,
+            ),
+            (
+                hidden_running,
+                &hidden_detected,
+                Some(TerminalAgent::ClaudeCode),
+                true,
+            ),
+            (hidden_host, &host_seen, None, true),
+        ] {
+            view.update(cx, |view, _| {
+                view.restore_agent_session(Some(recorded.clone()), true);
+                view.terminal.detected_agent = agent;
+                view.terminal.agent_confirmed = confirmed;
+            });
+        }
+        let workspaces = two_tab_workspace(
+            [shown_running, shown_restored],
+            [hidden_running, hidden_host],
+            cx,
+        );
+        let hold = |view: &Entity<TerminalView>,
+                    host: Option<TerminalAgent>,
+                    cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let surface = view.entity_id().as_u64();
+                hold_conversation(&workspaces, Some(0), surface, view, host, cx)
+            })
+        };
+
+        for (view, recorded, host) in [
+            (shown_running, &detected, None),
+            (hidden_running, &hidden_detected, None),
+            (hidden_host, &host_seen, Some(TerminalAgent::ClaudeCode)),
+        ] {
+            assert!(
+                hold(view, host, cx),
+                "a pane whose own agent runs is never written to"
+            );
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                assert!(!view.conversation_restore_pending());
+                assert!(view.terminal.queued_raw_input_for_test().is_empty());
+                assert_eq!(view.agent_session(), Some(recorded));
+                assert!(
+                    !is_waiting(Some(recorded), cx),
+                    "its conversation leaves the list"
+                );
+            });
+        }
+        cx.update(|_, cx| assert!(cx.global::<ForkResume>().parked.is_empty()));
+
+        assert!(
+            !hold(shown_restored, None, cx),
+            "an agent restored from the saved layout, which the host has not seen, does not stop the resume"
+        );
+        cx.update(|_, cx| {
+            assert!(shown_restored.read(cx).conversation_restore_pending());
+            assert!(is_waiting(Some(&saved_tag), cx));
         });
     }
 
@@ -1302,7 +1408,8 @@ mod tests {
         }
         let mut workspaces = two_tab_workspace([&shown, &shown_twin], [&hidden, &hidden_twin], cx);
         let surface = hidden.entity_id().as_u64();
-        let held = cx.update(|_, cx| hold_conversation(&workspaces, Some(0), surface, &hidden, cx));
+        let held =
+            cx.update(|_, cx| hold_conversation(&workspaces, Some(0), surface, &hidden, None, cx));
         assert!(held);
         cx.update(|_, cx| remember_parked(&mut workspaces, surface, cx));
         let workspace = &workspaces[0];
