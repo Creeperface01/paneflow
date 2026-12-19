@@ -377,6 +377,10 @@ impl TerminalView {
         self.conversation.restore == Some(RestorePhase::Ready)
     }
 
+    pub(crate) fn drop_conversation_restore(&mut self) {
+        self.conversation.restore = None;
+    }
+
     pub(super) fn conversation_host_attached(&mut self, cx: &mut Context<Self>) {
         match self.conversation.restore {
             Some(RestorePhase::AwaitingHost { duplicate_of: None })

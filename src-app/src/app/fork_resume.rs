@@ -240,6 +240,71 @@ fn persist_waiting(cx: &mut App) {
     .detach();
 }
 
+pub(crate) fn hold_conversation(
+    workspaces: &[Workspace],
+    shown: Option<usize>,
+    surface: u64,
+    terminal: &Entity<TerminalView>,
+    cx: &mut App,
+) -> bool {
+    if !cx.has_global::<ForkResume>() {
+        return false;
+    }
+    if terminal.read(cx).conversation_is_live() {
+        take_off_the_list(terminal, cx);
+        terminal.update(cx, |view, _| view.drop_conversation_restore());
+        return true;
+    }
+    if tab_is_shown(workspaces, shown, surface, cx) {
+        return false;
+    }
+    let Some(recorded) = parkable_conversation(terminal.read(cx)) else {
+        return false;
+    };
+    if let Some(location) = live_twin_location(workspaces, surface, &recorded, cx) {
+        take_off_the_list(terminal, cx);
+        terminal.update(cx, |view, cx| {
+            view.mark_conversation_live_owner(location, cx)
+        });
+        return true;
+    }
+    if cx.global_mut::<ForkResume>().park(surface, recorded) {
+        persist_waiting(cx);
+    }
+    true
+}
+
+fn live_twin_location(
+    workspaces: &[Workspace],
+    surface: u64,
+    recorded: &AgentSessionRef,
+    cx: &App,
+) -> Option<String> {
+    workspaces.iter().find_map(|workspace| {
+        workspace
+            .collect_panes()
+            .iter()
+            .position(|pane| {
+                pane.read(cx).terminals().any(|terminal| {
+                    let view = terminal.read(cx);
+                    terminal.entity_id().as_u64() != surface
+                        && view.conversation_is_live()
+                        && view.agent_session() == Some(recorded)
+                })
+            })
+            .map(|index| format!("pane {} of {}", index + 1, workspace.title))
+    })
+}
+
+fn take_off_the_list(terminal: &Entity<TerminalView>, cx: &mut App) {
+    let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
+        return;
+    };
+    if is_waiting(Some(&recorded), cx) && cx.global_mut::<ForkResume>().resumed(&recorded) {
+        persist_waiting(cx);
+    }
+}
+
 impl PaneFlowApp {
     pub(crate) fn fork_hold_conversation(
         &mut self,
@@ -247,18 +312,13 @@ impl PaneFlowApp {
         terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !cx.has_global::<ForkResume>()
-            || tab_is_shown(&self.workspaces, self.shown_workspace_idx(), surface, cx)
-        {
-            return false;
-        }
-        let Some(recorded) = parkable_conversation(terminal.read(cx)) else {
-            return false;
-        };
-        if cx.global_mut::<ForkResume>().park(surface, recorded) {
-            persist_waiting(cx);
-        }
-        true
+        hold_conversation(
+            &self.workspaces,
+            self.shown_workspace_idx(),
+            surface,
+            terminal,
+            cx,
+        )
     }
 
     pub(crate) fn fork_conversation_resumed(
@@ -266,12 +326,7 @@ impl PaneFlowApp {
         terminal: &Entity<TerminalView>,
         cx: &mut Context<Self>,
     ) {
-        let Some(recorded) = terminal.read(cx).agent_session().cloned() else {
-            return;
-        };
-        if is_waiting(Some(&recorded), cx) && cx.global_mut::<ForkResume>().resumed(&recorded) {
-            persist_waiting(cx);
-        }
+        take_off_the_list(terminal, cx);
     }
 
     pub(crate) fn fork_agent_session_changed(
@@ -357,7 +412,7 @@ mod tests {
     use crate::layout::{LayoutTree, SplitDirection};
     use crate::pane::{Pane, PaneSurface};
     use crate::terminal::TerminalEvent;
-    use crate::terminal::view::conversation::AgentSessionSignal;
+    use crate::terminal::view::conversation::{AgentSessionSignal, ConversationBanner};
     use crate::workspace::Tab;
 
     const FIRST_ID: &str = "3922faec-860a-47b1-8f2d-e6b9488c467c";
@@ -715,6 +770,151 @@ mod tests {
                 None,
                 "a conversation that runs live is never listed"
             );
+        });
+    }
+
+    fn start_live(view: &Entity<TerminalView>, id: &str, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| {
+            view.apply_agent_session_signal(
+                AgentSessionSignal::Started {
+                    runtime: "com.anthropic.claude-code",
+                    id,
+                    cwd: Some("/repo"),
+                    has_transcript: true,
+                },
+                cx,
+            );
+        });
+    }
+
+    fn two_tab_workspace(
+        shown_tab: [&Entity<TerminalView>; 2],
+        hidden_tab: [&Entity<TerminalView>; 2],
+        cx: &mut VisualTestContext,
+    ) -> Vec<Workspace> {
+        let stacked = |[behind, front]: [&Entity<TerminalView>; 2], cx: &mut VisualTestContext| {
+            let pane = cx.new(|cx| Pane::new(behind.clone(), 1, cx));
+            pane.update(cx, |pane, cx| {
+                pane.push_surface(PaneSurface::Terminal(front.clone()), cx);
+            });
+            pane
+        };
+        let shown_pane = stacked(shown_tab, cx);
+        let hidden_pane = stacked(hidden_tab, cx);
+        let mut workspace = Workspace::with_id(1, "first", shown_pane);
+        assert!(workspace.open_tab(Tab::new("hidden", Some(LayoutTree::Leaf(hidden_pane)))));
+        workspace.set_active_tab(0);
+        vec![workspace]
+    }
+
+    #[gpui::test]
+    fn a_conversation_live_in_another_view_is_never_listed(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_global(ForkResume::load(None)));
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (live_twin, idle_twin, hidden, hidden_other) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        for (view, recorded) in [
+            (&idle_twin, &second),
+            (&hidden, &first),
+            (&hidden_other, &second),
+        ] {
+            view.update(cx, |view, _| {
+                view.restore_agent_session(Some(recorded.clone()), true);
+            });
+        }
+        start_live(&live_twin, FIRST_ID, cx);
+        let workspaces = two_tab_workspace([&live_twin, &idle_twin], [&hidden, &hidden_other], cx);
+        cx.update(|_, cx| {
+            assert_eq!(live_twin.read(cx).agent_session(), Some(&first));
+            assert!(live_twin.read(cx).conversation_is_live());
+        });
+
+        let held = cx.update(|_, cx| {
+            let surface = hidden.entity_id().as_u64();
+            hold_conversation(&workspaces, Some(0), surface, &hidden, cx)
+        });
+        assert!(
+            held,
+            "the pane never types a conversation another pane runs"
+        );
+        cx.update(|_, cx| {
+            assert!(
+                !is_waiting(Some(&first), cx),
+                "a conversation already live elsewhere is not listed"
+            );
+            assert!(cx.global::<ForkResume>().parked.is_empty());
+            let view = hidden.read(cx);
+            assert!(!view.conversation_restore_pending());
+            assert_eq!(view.agent_session(), None);
+            assert_eq!(
+                view.conversation_banner(),
+                Some(&ConversationBanner::AlreadyResumed {
+                    location: "pane 1 of first".to_string()
+                })
+            );
+        });
+
+        let held = cx.update(|_, cx| {
+            let surface = hidden_other.entity_id().as_u64();
+            hold_conversation(&workspaces, Some(0), surface, &hidden_other, cx)
+        });
+        assert!(held);
+        cx.update(|_, cx| {
+            assert!(
+                is_waiting(Some(&second), cx),
+                "a twin that only records the conversation does not stop the park"
+            );
+            assert!(hidden_other.read(cx).conversation_restore_pending());
+        });
+    }
+
+    #[gpui::test]
+    fn a_pane_whose_own_agent_runs_live_is_never_typed_into(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let (first, second) = (claude(FIRST_ID), claude(SECOND_ID));
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (shown_live, shown_idle, hidden_live, hidden_idle) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        for (view, recorded) in [(&shown_live, &first), (&hidden_live, &second)] {
+            view.update(cx, |view, _| {
+                view.restore_agent_session(Some(recorded.clone()), true);
+            });
+        }
+        start_live(&shown_live, FIRST_ID, cx);
+        start_live(&hidden_live, SECOND_ID, cx);
+        let workspaces =
+            two_tab_workspace([&shown_live, &shown_idle], [&hidden_live, &hidden_idle], cx);
+        let hold = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let surface = view.entity_id().as_u64();
+                hold_conversation(&workspaces, Some(0), surface, view, cx)
+            })
+        };
+        assert!(!hold(&shown_live, cx), "no global, no change");
+
+        let mut resume = ForkResume::load(None);
+        resume.waiting = vec![first.clone(), second.clone()];
+        cx.update(|_, cx| cx.set_global(resume));
+        for (view, recorded) in [(&shown_live, &first), (&hidden_live, &second)] {
+            assert!(
+                hold(view, cx),
+                "the resume of a pane whose agent runs is never written"
+            );
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                assert!(!view.conversation_restore_pending());
+                assert_eq!(view.agent_session(), Some(recorded));
+                assert_eq!(view.conversation_banner(), None);
+                assert!(!is_waiting(Some(recorded), cx));
+            });
+        }
+        cx.update(|_, cx| {
+            let resume = cx.global::<ForkResume>();
+            assert!(resume.waiting.is_empty() && resume.parked.is_empty());
         });
     }
 }
