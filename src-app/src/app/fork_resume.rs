@@ -48,6 +48,12 @@ impl WaitingSnapshot {
     }
 }
 
+fn same_conversation(one: &AgentSessionRef, other: &AgentSessionRef) -> bool {
+    one.runtime == other.runtime
+        && one.id == other.id
+        && (!one.continues_latest() || one.cwd == other.cwd)
+}
+
 #[derive(Default)]
 pub(crate) struct ForkResume {
     waiting: Vec<AgentSessionRef>,
@@ -83,11 +89,13 @@ impl ForkResume {
     }
 
     pub(crate) fn is_waiting(&self, recorded: &AgentSessionRef) -> bool {
-        self.waiting.contains(recorded)
+        self.waiting
+            .iter()
+            .any(|listed| same_conversation(listed, recorded))
     }
 
     pub(crate) fn park(&mut self, surface: u64, recorded: AgentSessionRef) -> bool {
-        let new = !self.waiting.contains(&recorded);
+        let new = !self.is_waiting(&recorded);
         if new {
             self.waiting.push(recorded.clone());
         }
@@ -107,7 +115,8 @@ impl ForkResume {
 
     pub(crate) fn resumed(&mut self, recorded: &AgentSessionRef) -> bool {
         let before = self.waiting.len();
-        self.waiting.retain(|waiting| waiting != recorded);
+        self.waiting
+            .retain(|waiting| !same_conversation(waiting, recorded));
         self.waiting.len() != before
     }
 
@@ -120,14 +129,19 @@ impl ForkResume {
         let before = self.waiting.len();
         let parked = &self.parked;
         self.waiting.retain(|waiting| {
-            !gone.contains(waiting) || parked.values().any(|kept| kept == waiting)
+            let same = |recorded: &AgentSessionRef| same_conversation(waiting, recorded);
+            !gone.iter().any(same) || parked.values().any(same)
         });
         self.waiting.len() != before
     }
 
     pub(crate) fn retain_recorded(&mut self, recorded: &[AgentSessionRef]) -> bool {
         let before = self.waiting.len();
-        self.waiting.retain(|waiting| recorded.contains(waiting));
+        self.waiting.retain(|waiting| {
+            recorded
+                .iter()
+                .any(|recorded| same_conversation(waiting, recorded))
+        });
         self.waiting.len() != before
     }
 
@@ -446,7 +460,9 @@ fn live_twin_location(
                     let view = terminal.read(cx);
                     terminal.entity_id().as_u64() != surface
                         && view.conversation_is_live()
-                        && view.agent_session() == Some(recorded)
+                        && view
+                            .agent_session()
+                            .is_some_and(|live| same_conversation(live, recorded))
                 })
             })
             .map(|index| format!("pane {} of {}", index + 1, workspace.title))
@@ -616,6 +632,13 @@ mod tests {
         }
     }
 
+    fn claude_in(id: &str, cwd: &str) -> AgentSessionRef {
+        AgentSessionRef {
+            cwd: Some(cwd.to_string()),
+            ..claude(id)
+        }
+    }
+
     fn fx(cwd: &str) -> AgentSessionRef {
         AgentSessionRef {
             runtime: "sh.fx.cli".to_string(),
@@ -766,6 +789,53 @@ mod tests {
             read_waiting(&waiting_path_in(home.path())),
             vec![first, second]
         );
+    }
+
+    #[test]
+    fn the_list_knows_a_conversation_by_runtime_and_id_whatever_its_folder() {
+        let (listed, elsewhere) = (claude(FIRST_ID), claude_in(FIRST_ID, "/elsewhere"));
+        let mut resume = ForkResume::waiting_on(std::slice::from_ref(&listed));
+        assert!(resume.is_waiting(&elsewhere));
+        assert!(
+            !resume.park(2, elsewhere.clone()),
+            "the same conversation is listed once"
+        );
+        assert_eq!(
+            resume.waiting,
+            vec![listed.clone()],
+            "the list keeps the full ref it was given"
+        );
+        assert!(!resume.retain_recorded(std::slice::from_ref(&elsewhere)));
+        resume.park(1, listed.clone());
+        assert!(
+            !resume.drop_gone(|surface| surface != 1),
+            "surface 2 still waits on the same conversation from another folder"
+        );
+        assert!(
+            resume.agent_session_changed(Some(&elsewhere), true),
+            "a live start from another folder takes it off the list"
+        );
+        assert!(!resume.is_waiting(&listed));
+
+        let codex = AgentSessionRef {
+            runtime: "com.openai.codex".to_string(),
+            ..claude(FIRST_ID)
+        };
+        let resume = ForkResume::waiting_on(std::slice::from_ref(&listed));
+        assert!(
+            !resume.is_waiting(&codex),
+            "another runtime is another conversation"
+        );
+        assert!(!resume.is_waiting(&claude(SECOND_ID)));
+
+        let mut continuing = ForkResume::waiting_on(&[fx("/repo")]);
+        assert!(continuing.is_waiting(&fx("/repo")));
+        assert!(
+            !continuing.is_waiting(&fx("/other")),
+            "a conversation without an id belongs to its folder"
+        );
+        assert!(!continuing.resumed(&fx("/other")));
+        assert!(continuing.resumed(&fx("/repo")));
     }
 
     #[gpui::test]
@@ -963,12 +1033,16 @@ mod tests {
     }
 
     fn start_live(view: &Entity<TerminalView>, id: &str, cx: &mut VisualTestContext) {
+        start_live_in(view, id, "/repo", cx);
+    }
+
+    fn start_live_in(view: &Entity<TerminalView>, id: &str, cwd: &str, cx: &mut VisualTestContext) {
         view.update(cx, |view, cx| {
             view.apply_agent_session_signal(
                 AgentSessionSignal::Started {
                     runtime: "com.anthropic.claude-code",
                     id,
-                    cwd: Some("/repo"),
+                    cwd: Some(cwd),
                     has_transcript: true,
                 },
                 cx,
@@ -1057,6 +1131,38 @@ mod tests {
                 "a twin that only records the conversation does not stop the park"
             );
             assert!(hidden_other.read(cx).conversation_restore_pending());
+        });
+    }
+
+    #[gpui::test]
+    fn a_conversation_live_in_another_view_from_another_folder_is_never_listed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_global(ForkResume::waiting_on(&[claude(FIRST_ID)])));
+        let terminal =
+            |cx: &mut VisualTestContext| cx.new(|cx| TerminalView::display_only_for_test(1, cx));
+        let (live_twin, shown_idle, hidden, hidden_idle) =
+            (terminal(cx), terminal(cx), terminal(cx), terminal(cx));
+        hidden.update(cx, |view, _| {
+            view.restore_agent_session(Some(claude(FIRST_ID)), true);
+        });
+        start_live_in(&live_twin, FIRST_ID, "/elsewhere", cx);
+        let workspaces = two_tab_workspace([&live_twin, &shown_idle], [&hidden, &hidden_idle], cx);
+        let held = cx.update(|_, cx| {
+            let surface = hidden.entity_id().as_u64();
+            hold_conversation(&workspaces, Some(0), surface, &hidden, cx)
+        });
+        assert!(held);
+        cx.update(|_, cx| {
+            assert!(!is_waiting(Some(&claude(FIRST_ID)), cx));
+            assert!(cx.global::<ForkResume>().parked.is_empty());
+            assert_eq!(
+                hidden.read(cx).conversation_banner(),
+                Some(&ConversationBanner::AlreadyResumed {
+                    location: "pane 1 of first".to_string()
+                })
+            );
         });
     }
 
