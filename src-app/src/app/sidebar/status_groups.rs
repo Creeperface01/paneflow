@@ -359,7 +359,10 @@ mod tests {
                 state,
                 count: 1,
                 tint: None,
-                fork: Some(super::super::fork_dot::ForkMark { dot, idle }),
+                fork: Some(super::super::fork_dot::ForkMark {
+                    badge: super::super::fork_dot::Badge::live(dot),
+                    idle,
+                }),
             })
         };
         assert_eq!(

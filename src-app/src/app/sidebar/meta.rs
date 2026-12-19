@@ -84,7 +84,7 @@ where
             *slot = true;
         }
         let rank = AgentRank::of(session, unread_at.is_some());
-        fork_ranks.push((session.fork_dot, rank, session.tool));
+        fork_ranks.push(super::fork_dot::Ranked::of(session, rank));
         if rank == AgentRank::Working {
             mixed_working_tools |= working_tool.is_some_and(|tool| tool != session.tool);
             working_tool = Some(session.tool);
@@ -403,7 +403,7 @@ mod tests {
                 count: 1,
                 tint: None,
                 fork: Some(super::super::fork_dot::ForkMark {
-                    dot: paneflow_fork::Dot::Done,
+                    badge: super::super::fork_dot::Badge::live(paneflow_fork::Dot::Done),
                     idle: true,
                 }),
             })

@@ -8,13 +8,20 @@ use paneflow_fork::Dot;
 
 use super::agents::AgentRank;
 use super::lane::Lane;
-use super::{SIDEBAR_LANE_GLYPH_SIZE, SidebarAgentState, SidebarAgentSummary, lane_state};
+use super::lane::{
+    STATUS_BADGE_HEIGHT, STATUS_BADGE_PADDING_X, STATUS_BADGE_RADIUS, STATUS_BADGE_TINT_DARK,
+    STATUS_BADGE_TINT_LIGHT,
+};
+use super::{SidebarAgentState, SidebarAgentSummary, lane_state};
 use crate::agent_launcher::TerminalAgent;
+use crate::ai_types::AgentSession;
 use crate::app::pull_request::PullRequest;
 use crate::ui_primitives::TooltipDelayExt;
 
-const DOT_SIZE: f32 = 7.;
-const DOT_GAP: f32 = 3.;
+const BADGE_GLYPH_SIZE: f32 = 6.;
+const BADGE_GLYPH_GAP: f32 = 4.;
+const BADGE_RING_STROKE: f32 = 1.5;
+const BADGE_OUTLINE_STROKE: f32 = 1.;
 
 const NEW_DARK: u32 = 0xf5f5f5;
 const NEW_LIGHT: u32 = 0xffffff;
@@ -28,23 +35,149 @@ const WAITING: u32 = 0xfacc15;
 const WAITING_OUTLINE_LIGHT: u32 = 0xa16207;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Badge {
+    pub dot: Dot,
+    pub remembered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BadgeGlyph {
+    Dot,
+    Ring,
+    Warning,
+}
+
+impl Badge {
+    pub(super) fn live(dot: Dot) -> Self {
+        Self {
+            dot,
+            remembered: false,
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "remembered badges are produced once resumable sessions are wired in"
+    )]
+    pub(super) fn remembered(dot: Dot) -> Self {
+        Self {
+            dot,
+            remembered: true,
+        }
+    }
+
+    pub(super) fn of_session(session: &AgentSession) -> Option<Self> {
+        session.fork_dot.map(Self::live)
+    }
+
+    pub(super) fn stopped(self) -> bool {
+        self.remembered && matches!(self.dot, Dot::Working | Dot::Background)
+    }
+
+    pub(super) fn word(self) -> &'static str {
+        if self.stopped() {
+            return "Stopped";
+        }
+        match self.dot {
+            Dot::Waiting => "Needs you",
+            Dot::Error => "Error",
+            Dot::Working => "Working",
+            Dot::Background => "Background",
+            Dot::Done => "Done",
+            Dot::New => "Idle",
+        }
+    }
+
+    pub(super) fn tooltip(self) -> &'static str {
+        if !self.remembered {
+            return self.dot.tooltip();
+        }
+        match self.dot {
+            Dot::Waiting => "Needed you before the restart; resumes when you open this tab",
+            Dot::Error => "Error before the restart; resumes when you open this tab",
+            Dot::Done => "Done before the restart; resumes when you open this tab",
+            Dot::New => "Idle before the restart; resumes when you open this tab",
+            Dot::Working => "Was working when PaneFlow stopped; resumes when you open this tab",
+            Dot::Background => {
+                "Was running a background task when PaneFlow stopped; resumes when you open this tab"
+            }
+        }
+    }
+
+    pub(super) fn glyph(self) -> BadgeGlyph {
+        if self.stopped() {
+            BadgeGlyph::Warning
+        } else if self.remembered {
+            BadgeGlyph::Ring
+        } else {
+            BadgeGlyph::Dot
+        }
+    }
+
+    pub(super) fn selector(self) -> String {
+        let wire = self.dot.wire();
+        if self.stopped() {
+            format!("fork-dot-{wire}-stopped")
+        } else if self.remembered {
+            format!("fork-dot-{wire}-remembered")
+        } else {
+            format!("fork-dot-{wire}")
+        }
+    }
+}
+
+pub(super) fn badge_label(badge: Badge, count: usize) -> String {
+    if count > 1 {
+        format!("{} \u{b7} {count}", badge.word())
+    } else {
+        badge.word().to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ranked {
+    pub dot: Option<Dot>,
+    pub rank: AgentRank,
+    pub tool: TerminalAgent,
+    pub remembered: bool,
+}
+
+impl Ranked {
+    pub(super) fn of(session: &AgentSession, rank: AgentRank) -> Self {
+        Self {
+            dot: session.fork_dot,
+            rank,
+            tool: session.tool,
+            remembered: false,
+        }
+    }
+
+    fn badge(self) -> Option<Badge> {
+        self.dot.map(|dot| Badge {
+            dot,
+            remembered: self.remembered,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Pick {
-    Dot { dot: Dot, rank: AgentRank },
+    Dot { badge: Badge, rank: AgentRank },
     Other(AgentRank),
 }
 
 impl Pick {
-    fn of((dot, rank): (Option<Dot>, AgentRank)) -> Self {
-        match dot {
-            Some(dot) => Self::Dot { dot, rank },
+    fn of((badge, rank): (Option<Badge>, AgentRank)) -> Self {
+        match badge {
+            Some(badge) => Self::Dot { badge, rank },
             None => Self::Other(rank),
         }
     }
 
-    fn urgency(self) -> (Option<Dot>, Reverse<AgentRank>, bool) {
+    fn urgency(self) -> (Option<Dot>, Reverse<AgentRank>, bool, bool) {
         match self {
-            Self::Dot { dot, rank } => (Some(dot), Reverse(rank), true),
-            Self::Other(rank) => (other_agent_level(rank), Reverse(rank), false),
+            Self::Dot { badge, rank } => (Some(badge.dot), Reverse(rank), true, !badge.remembered),
+            Self::Other(rank) => (other_agent_level(rank), Reverse(rank), false, true),
         }
     }
 }
@@ -60,7 +193,7 @@ fn other_agent_level(rank: AgentRank) -> Option<Dot> {
     }
 }
 
-pub(super) fn pick(sessions: &[(Option<Dot>, AgentRank)]) -> Option<Pick> {
+pub(super) fn pick(sessions: &[(Option<Badge>, AgentRank)]) -> Option<Pick> {
     sessions
         .iter()
         .copied()
@@ -71,57 +204,60 @@ pub(super) fn pick(sessions: &[(Option<Dot>, AgentRank)]) -> Option<Pick> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ForkMark {
-    pub dot: Dot,
+    pub badge: Badge,
     pub idle: bool,
 }
 
 pub(super) fn summary(
-    sessions: &[(Option<Dot>, AgentRank, TerminalAgent)],
+    sessions: &[Ranked],
     unclaimed_results: usize,
 ) -> Option<Option<SidebarAgentSummary>> {
-    if sessions.iter().all(|(dot, _, _)| dot.is_none()) {
+    if sessions.iter().all(|ranked| ranked.dot.is_none()) {
         return None;
     }
     let unclaimed = std::iter::repeat_n((None, AgentRank::Done), unclaimed_results);
     let ranked: Vec<_> = sessions
         .iter()
-        .map(|&(dot, rank, _)| (dot, rank))
+        .map(|&session| (session.badge(), session.rank))
         .chain(unclaimed)
         .collect();
     Some(match pick(&ranked) {
-        Some(Pick::Dot { dot, rank }) => Some(dot_summary(&ranked, dot, rank)),
+        Some(Pick::Dot { badge, rank }) => Some(dot_summary(&ranked, badge, rank)),
         Some(Pick::Other(rank)) => other_agent_summary(&ranked, sessions, rank),
         None => None,
     })
 }
 
 fn dot_summary(
-    ranked: &[(Option<Dot>, AgentRank)],
-    dot: Dot,
+    ranked: &[(Option<Badge>, AgentRank)],
+    badge: Badge,
     rank: AgentRank,
 ) -> SidebarAgentSummary {
     let shown = lane_state(rank);
     SidebarAgentSummary {
         state: shown.unwrap_or(SidebarAgentState::Finished),
-        count: ranked.iter().filter(|(held, _)| *held == Some(dot)).count(),
+        count: ranked
+            .iter()
+            .filter(|(held, _)| *held == Some(badge))
+            .count(),
         tint: None,
         fork: Some(ForkMark {
-            dot,
+            badge,
             idle: shown.is_none(),
         }),
     }
 }
 
 fn other_agent_summary(
-    ranked: &[(Option<Dot>, AgentRank)],
-    sessions: &[(Option<Dot>, AgentRank, TerminalAgent)],
+    ranked: &[(Option<Badge>, AgentRank)],
+    sessions: &[Ranked],
     rank: AgentRank,
 ) -> Option<SidebarAgentSummary> {
     Some(SidebarAgentSummary {
         state: lane_state(rank)?,
         count: ranked
             .iter()
-            .filter(|&&(dot, held)| dot.is_none() && held == rank)
+            .filter(|&&(badge, held)| badge.is_none() && held == rank)
             .count(),
         tint: (rank == AgentRank::Working)
             .then(|| working_tint(sessions))
@@ -130,11 +266,11 @@ fn other_agent_summary(
     })
 }
 
-fn working_tint(sessions: &[(Option<Dot>, AgentRank, TerminalAgent)]) -> Option<u32> {
+fn working_tint(sessions: &[Ranked]) -> Option<u32> {
     let mut tools = sessions
         .iter()
-        .filter(|(_, rank, _)| *rank == AgentRank::Working)
-        .map(|&(_, _, tool)| tool);
+        .filter(|session| session.rank == AgentRank::Working)
+        .map(|session| session.tool);
     let first = tools.next()?;
     tools
         .all(|tool| tool == first)
@@ -155,13 +291,13 @@ pub(super) fn yields_to_pull_request(
     is_idle_mark(Some(summary)) && super::lane::infer_lane(None, pull_request).is_some()
 }
 
-pub(super) fn lane_dot(lane: Lane) -> Option<(Dot, usize)> {
+pub(super) fn lane_dot(lane: Lane) -> Option<(Badge, usize)> {
     match lane {
         Lane::Agent(SidebarAgentSummary {
             fork: Some(mark),
             count,
             ..
-        }) => Some((mark.dot, count)),
+        }) => Some((mark.badge, count)),
         Lane::Agent(_) | Lane::PullRequest(_) => None,
     }
 }
@@ -197,29 +333,91 @@ fn dot_ink(dot: Dot, ui: crate::theme::UiColors) -> DotInk {
     DotInk { fill, outline }
 }
 
-pub(super) fn render_dot(
-    dot: Dot,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct BadgeInk {
+    pub text: gpui::Hsla,
+    pub fill: Option<gpui::Hsla>,
+    pub outline: Option<gpui::Hsla>,
+}
+
+pub(super) fn badge_ink(badge: Badge, ui: crate::theme::UiColors) -> BadgeInk {
+    let text = dot_ink(badge.dot, ui).text();
+    if badge.remembered {
+        return BadgeInk {
+            text,
+            fill: None,
+            outline: Some(text),
+        };
+    }
+    let tint = if ui.base.l > 0.5 {
+        STATUS_BADGE_TINT_LIGHT
+    } else {
+        STATUS_BADGE_TINT_DARK
+    };
+    BadgeInk {
+        text,
+        fill: Some(text.opacity(tint)),
+        outline: None,
+    }
+}
+
+fn render_badge_glyph(glyph: BadgeGlyph, color: gpui::Hsla) -> AnyElement {
+    match glyph {
+        BadgeGlyph::Dot => div()
+            .flex_none()
+            .size(px(BADGE_GLYPH_SIZE))
+            .rounded_full()
+            .bg(color)
+            .into_any_element(),
+        BadgeGlyph::Ring => div()
+            .flex_none()
+            .size(px(BADGE_GLYPH_SIZE))
+            .rounded_full()
+            .border(px(BADGE_RING_STROKE))
+            .border_color(color)
+            .into_any_element(),
+        BadgeGlyph::Warning => div().flex_none().child("\u{26a0}").into_any_element(),
+    }
+}
+
+pub(super) fn render_badge(
+    badge: Badge,
     count: usize,
     row_key: &str,
     ui: crate::theme::UiColors,
 ) -> AnyElement {
-    let ink = dot_ink(dot, ui);
-    let tooltip = SharedString::from(dot.tooltip());
-    let circle = div()
-        .flex_none()
-        .size(px(DOT_SIZE))
-        .rounded_full()
-        .bg(ink.fill)
-        .when_some(ink.outline, |circle, outline| {
-            circle.border_1().border_color(outline)
-        });
-    let glyph = div()
-        .size(px(SIDEBAR_LANE_GLYPH_SIZE))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(circle);
+    let ink = badge_ink(badge, ui);
+    let tooltip = SharedString::from(badge.tooltip());
+    let pill = crate::ui_primitives::squircle_skin(
+        div()
+            .id(SharedString::from(format!("fork-badge-{row_key}")))
+            .flex_none()
+            .mt(px(super::sidebar_glyph_top(STATUS_BADGE_HEIGHT)))
+            .h(px(STATUS_BADGE_HEIGHT))
+            .px(px(STATUS_BADGE_PADDING_X))
+            .flex()
+            .items_center()
+            .gap(px(BADGE_GLYPH_GAP))
+            .text_size(crate::ui_primitives::BODY)
+            .line_height(px(STATUS_BADGE_HEIGHT))
+            .font_features(super::tabular_numerals())
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .text_color(ink.text),
+        SharedString::from(format!("fork-badge-group-{row_key}")),
+        STATUS_BADGE_RADIUS,
+        ink.fill,
+        None,
+    )
+    .when_some(ink.outline, |pill, outline| {
+        pill.child(crate::ui_primitives::squircle::squircle_border(
+            STATUS_BADGE_RADIUS,
+            px(BADGE_OUTLINE_STROKE),
+            outline,
+        ))
+    })
+    .child(render_badge_glyph(badge.glyph(), ink.text))
+    .child(badge_label(badge, count));
     div()
         .id(SharedString::from(format!("lane-{row_key}")))
         .flex_none()
@@ -228,30 +426,10 @@ pub(super) fn render_dot(
         .flex_row()
         .items_start()
         .justify_end()
-        .gap(px(DOT_GAP))
-        .text_size(crate::ui_primitives::LABEL_XS)
-        .line_height(px(super::SIDEBAR_ROW_LINE_HEIGHT))
-        .font_features(super::tabular_numerals())
-        .font_weight(FontWeight::MEDIUM)
-        .whitespace_nowrap()
-        .text_color(ink.text())
         .aria_label(tooltip.clone())
         .delayed_tooltip(crate::ui_primitives::text_tooltip(tooltip))
-        .debug_selector(move || format!("fork-dot-{}", dot.wire()))
-        .child(
-            div()
-                .flex_none()
-                .mt(px(super::sidebar_lane_glyph_top()))
-                .child(glyph),
-        )
-        .when(count > 1, |slot| {
-            let label_axis = super::sidebar_text_ink_axis(
-                crate::ui_primitives::LABEL_XS.as_f32(),
-                super::GEIST_CAP_HEIGHT_EM,
-            );
-            let drop = (super::sidebar_lane_glyph_center() - label_axis).round();
-            slot.child(div().relative().top(px(drop)).child(count.to_string()))
-        })
+        .debug_selector(move || badge.selector())
+        .child(pill)
         .into_any_element()
 }
 
@@ -275,10 +453,23 @@ mod tests {
         }
     }
 
+    fn ranked(dot: Option<Dot>, rank: AgentRank) -> Ranked {
+        Ranked {
+            dot,
+            rank,
+            tool: TerminalAgent::ClaudeCode,
+            remembered: false,
+        }
+    }
+
+    fn word_of(dot: Dot, remembered: bool) -> &'static str {
+        Badge { dot, remembered }.word()
+    }
+
     #[test]
     fn pick_follows_the_dot_order_not_paneflows() {
-        let unread_green = (Some(Dot::Done), AgentRank::Done);
-        let blue = (Some(Dot::Working), AgentRank::Working);
+        let unread_green = (Some(Badge::live(Dot::Done)), AgentRank::Done);
+        let blue = (Some(Badge::live(Dot::Working)), AgentRank::Working);
         assert!(
             AgentRank::Done < AgentRank::Working,
             "PaneFlow puts Done first"
@@ -287,7 +478,7 @@ mod tests {
             assert_eq!(
                 pick(&sessions),
                 Some(Pick::Dot {
-                    dot: Dot::Working,
+                    badge: Badge::live(Dot::Working),
                     rank: AgentRank::Working
                 })
             );
@@ -296,20 +487,20 @@ mod tests {
 
     #[test]
     fn pick_purple_beats_green_and_loses_to_blue() {
-        let purple = (Some(Dot::Background), AgentRank::Working);
-        let green = (Some(Dot::Done), AgentRank::Done);
-        let blue = (Some(Dot::Working), AgentRank::Working);
+        let purple = (Some(Badge::live(Dot::Background)), AgentRank::Working);
+        let green = (Some(Badge::live(Dot::Done)), AgentRank::Done);
+        let blue = (Some(Badge::live(Dot::Working)), AgentRank::Working);
         assert_eq!(
             pick(&[green, purple]),
             Some(Pick::Dot {
-                dot: Dot::Background,
+                badge: Badge::live(Dot::Background),
                 rank: AgentRank::Working
             })
         );
         assert_eq!(
             pick(&[purple, blue]),
             Some(Pick::Dot {
-                dot: Dot::Working,
+                badge: Badge::live(Dot::Working),
                 rank: AgentRank::Working
             })
         );
@@ -318,7 +509,7 @@ mod tests {
     #[test]
     fn pick_lets_another_agents_need_you_win_over_a_working_dot() {
         let codex_blocked = (None, AgentRank::Blocked);
-        let claude_working = (Some(Dot::Working), AgentRank::Working);
+        let claude_working = (Some(Badge::live(Dot::Working)), AgentRank::Working);
         assert_eq!(
             pick(&[claude_working, codex_blocked]),
             Some(Pick::Other(AgentRank::Blocked))
@@ -328,7 +519,7 @@ mod tests {
     #[test]
     fn pick_prefers_the_dot_on_a_tie() {
         let codex_blocked = (None, AgentRank::Blocked);
-        let claude_waiting = (Some(Dot::Waiting), AgentRank::Blocked);
+        let claude_waiting = (Some(Badge::live(Dot::Waiting)), AgentRank::Blocked);
         for sessions in [
             [codex_blocked, claude_waiting],
             [claude_waiting, codex_blocked],
@@ -336,15 +527,21 @@ mod tests {
             assert!(matches!(
                 pick(&sessions),
                 Some(Pick::Dot {
-                    dot: Dot::Waiting,
+                    badge: Badge {
+                        dot: Dot::Waiting,
+                        ..
+                    },
                     ..
                 })
             ));
         }
         assert_eq!(
-            pick(&[(None, AgentRank::Idle), (Some(Dot::New), AgentRank::Idle)]),
+            pick(&[
+                (None, AgentRank::Idle),
+                (Some(Badge::live(Dot::New)), AgentRank::Idle)
+            ]),
             Some(Pick::Dot {
-                dot: Dot::New,
+                badge: Badge::live(Dot::New),
                 rank: AgentRank::Idle
             }),
             "an idle agent ties with a white dot"
@@ -359,10 +556,10 @@ mod tests {
         assert_eq!(
             pick(&[
                 (None, AgentRank::NoStatus),
-                (Some(Dot::New), AgentRank::Idle)
+                (Some(Badge::live(Dot::New)), AgentRank::Idle)
             ]),
             Some(Pick::Dot {
-                dot: Dot::New,
+                badge: Badge::live(Dot::New),
                 rank: AgentRank::Idle
             }),
             "no status ranks below every dot"
@@ -371,10 +568,9 @@ mod tests {
 
     #[test]
     fn a_dot_summary_counts_the_sessions_of_its_dot_and_marks_only_an_idle_winner() {
-        let claude = TerminalAgent::ClaudeCode;
-        let unread_green = (Some(Dot::Done), AgentRank::Done, claude);
-        let seen_green = (Some(Dot::Done), AgentRank::Idle, claude);
-        let white = (Some(Dot::New), AgentRank::Idle, claude);
+        let unread_green = ranked(Some(Dot::Done), AgentRank::Done);
+        let seen_green = ranked(Some(Dot::Done), AgentRank::Idle);
+        let white = ranked(Some(Dot::New), AgentRank::Idle);
         assert_eq!(
             summary(&[seen_green, white, unread_green], 0),
             Some(Some(SidebarAgentSummary {
@@ -382,7 +578,7 @@ mod tests {
                 count: 2,
                 tint: None,
                 fork: Some(ForkMark {
-                    dot: Dot::Done,
+                    badge: Badge::live(Dot::Done),
                     idle: false
                 }),
             })),
@@ -393,18 +589,18 @@ mod tests {
                 .flatten()
                 .and_then(|summary| summary.fork),
             Some(ForkMark {
-                dot: Dot::Done,
+                badge: Badge::live(Dot::Done),
                 idle: true
             })
         );
         assert_eq!(
-            summary(&[(Some(Dot::Background), AgentRank::Working, claude)], 0)
+            summary(&[ranked(Some(Dot::Background), AgentRank::Working)], 0)
                 .flatten()
                 .map(|summary| (summary.state, summary.fork)),
             Some((
                 SidebarAgentState::Thinking,
                 Some(ForkMark {
-                    dot: Dot::Background,
+                    badge: Badge::live(Dot::Background),
                     idle: false
                 })
             ))
@@ -420,7 +616,7 @@ mod tests {
             "an unread result without a live session is another agent's Done"
         );
         assert_eq!(
-            summary(&[(None, AgentRank::Blocked, claude), white], 0),
+            summary(&[ranked(None, AgentRank::Blocked), white], 0),
             Some(Some(SidebarAgentSummary {
                 state: SidebarAgentState::NeedsInput,
                 count: 1,
@@ -429,7 +625,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            summary(&[(None, AgentRank::Blocked, claude)], 1),
+            summary(&[ranked(None, AgentRank::Blocked)], 1),
             None,
             "a row without a dot is left to PaneFlow"
         );
@@ -557,7 +753,7 @@ mod tests {
                     count: 1,
                     tint: None,
                     fork: Some(ForkMark {
-                        dot: Dot::Done,
+                        badge: Badge::live(Dot::Done),
                         idle: false
                     }),
                 })
@@ -583,5 +779,200 @@ mod tests {
             assert!(ink.outline.is_some(), "{dot:?} on light");
             assert_eq!(ink.text(), ink.outline.unwrap_or(ink.fill));
         }
+    }
+
+    #[test]
+    fn every_badge_has_its_word() {
+        for (dot, word) in [
+            (Dot::Waiting, "Needs you"),
+            (Dot::Error, "Error"),
+            (Dot::Working, "Working"),
+            (Dot::Background, "Background"),
+            (Dot::Done, "Done"),
+            (Dot::New, "Idle"),
+        ] {
+            assert_eq!(word_of(dot, false), word, "{dot:?} live");
+        }
+        for (dot, word) in [
+            (Dot::Waiting, "Needs you"),
+            (Dot::Error, "Error"),
+            (Dot::Done, "Done"),
+            (Dot::New, "Idle"),
+            (Dot::Working, "Stopped"),
+            (Dot::Background, "Stopped"),
+        ] {
+            assert_eq!(word_of(dot, true), word, "{dot:?} remembered");
+        }
+    }
+
+    #[test]
+    fn only_a_remembered_working_or_background_badge_is_stopped() {
+        for dot in Dot::ALL {
+            assert!(!Badge::live(dot).stopped(), "{dot:?} live");
+            assert_eq!(
+                Badge::remembered(dot).stopped(),
+                matches!(dot, Dot::Working | Dot::Background),
+                "{dot:?} remembered"
+            );
+        }
+    }
+
+    #[test]
+    fn remembered_badges_explain_the_restart_in_their_tooltip() {
+        for (dot, tooltip) in [
+            (
+                Dot::Waiting,
+                "Needed you before the restart; resumes when you open this tab",
+            ),
+            (
+                Dot::Error,
+                "Error before the restart; resumes when you open this tab",
+            ),
+            (
+                Dot::Done,
+                "Done before the restart; resumes when you open this tab",
+            ),
+            (
+                Dot::New,
+                "Idle before the restart; resumes when you open this tab",
+            ),
+            (
+                Dot::Working,
+                "Was working when PaneFlow stopped; resumes when you open this tab",
+            ),
+            (
+                Dot::Background,
+                "Was running a background task when PaneFlow stopped; resumes when you open this tab",
+            ),
+        ] {
+            assert_eq!(Badge::remembered(dot).tooltip(), tooltip, "{dot:?}");
+            assert_eq!(Badge::live(dot).tooltip(), dot.tooltip(), "{dot:?} live");
+        }
+    }
+
+    #[test]
+    fn a_badge_label_carries_the_count_after_a_middle_dot() {
+        assert_eq!(badge_label(Badge::live(Dot::Error), 2), "Error \u{b7} 2");
+        assert_eq!(badge_label(Badge::live(Dot::Done), 1), "Done");
+        assert_eq!(
+            badge_label(Badge::remembered(Dot::Working), 3),
+            "Stopped \u{b7} 3"
+        );
+    }
+
+    #[test]
+    fn live_badges_fill_and_remembered_badges_outline() {
+        let hex = |value: u32| gpui::Hsla::from(rgb(value));
+        let live = Badge::live(Dot::Done);
+        assert_eq!(
+            badge_ink(live, dark()),
+            BadgeInk {
+                text: hex(DONE_DARK),
+                fill: Some(hex(DONE_DARK).opacity(0.16)),
+                outline: None,
+            }
+        );
+        assert_eq!(
+            badge_ink(live, light()),
+            BadgeInk {
+                text: hex(DONE_LIGHT),
+                fill: Some(hex(DONE_LIGHT).opacity(0.08)),
+                outline: None,
+            }
+        );
+        for ui in [dark(), light()] {
+            let ink = badge_ink(Badge::remembered(Dot::Done), ui);
+            assert_eq!(ink.fill, None);
+            assert_eq!(ink.outline, Some(ink.text));
+        }
+    }
+
+    #[test]
+    fn glyphs_follow_live_remembered_and_stopped() {
+        assert_eq!(Badge::live(Dot::Working).glyph(), BadgeGlyph::Dot);
+        assert_eq!(Badge::remembered(Dot::Done).glyph(), BadgeGlyph::Ring);
+        assert_eq!(Badge::remembered(Dot::Working).glyph(), BadgeGlyph::Warning);
+    }
+
+    #[test]
+    fn selectors_name_the_wire_word_and_the_kind() {
+        assert_eq!(Badge::live(Dot::Done).selector(), "fork-dot-done");
+        assert_eq!(
+            Badge::remembered(Dot::Done).selector(),
+            "fork-dot-done-remembered"
+        );
+        assert_eq!(
+            Badge::remembered(Dot::Working).selector(),
+            "fork-dot-working-stopped"
+        );
+    }
+
+    #[test]
+    fn pick_prefers_a_live_dot_over_a_remembered_one_of_the_same_level() {
+        let live = (Some(Badge::live(Dot::Done)), AgentRank::Done);
+        let remembered = (Some(Badge::remembered(Dot::Done)), AgentRank::Done);
+        for sessions in [[live, remembered], [remembered, live]] {
+            assert_eq!(
+                pick(&sessions),
+                Some(Pick::Dot {
+                    badge: Badge::live(Dot::Done),
+                    rank: AgentRank::Done
+                })
+            );
+        }
+        let remembered_error = (Some(Badge::remembered(Dot::Error)), AgentRank::Errored);
+        assert_eq!(
+            pick(&[live, remembered_error]),
+            Some(Pick::Dot {
+                badge: Badge::remembered(Dot::Error),
+                rank: AgentRank::Errored
+            }),
+            "a more urgent remembered badge still wins"
+        );
+    }
+
+    #[test]
+    fn the_summary_mark_carries_the_winners_remembered_flag() {
+        let remembered_waiting = Ranked {
+            remembered: true,
+            ..ranked(Some(Dot::Waiting), AgentRank::Blocked)
+        };
+        let live_done = ranked(Some(Dot::Done), AgentRank::Done);
+        let decided = summary(&[live_done, remembered_waiting], 0)
+            .flatten()
+            .and_then(|summary| summary.fork);
+        assert_eq!(
+            decided,
+            Some(ForkMark {
+                badge: Badge::remembered(Dot::Waiting),
+                idle: false
+            })
+        );
+        let decided = summary(&[remembered_waiting, remembered_waiting], 0)
+            .flatten()
+            .map(|summary| summary.count);
+        assert_eq!(decided, Some(2));
+    }
+
+    #[test]
+    fn a_live_session_yields_a_live_badge() {
+        let session = agent(
+            TerminalAgent::ClaudeCode,
+            AgentState::Thinking,
+            1,
+            Some(Dot::Working),
+        );
+        assert_eq!(Badge::of_session(&session), Some(Badge::live(Dot::Working)));
+        let plain = agent(codex(), AgentState::Thinking, 2, None);
+        assert_eq!(Badge::of_session(&plain), None);
+        assert_eq!(
+            Ranked::of(&session, AgentRank::Working),
+            Ranked {
+                dot: Some(Dot::Working),
+                rank: AgentRank::Working,
+                tool: TerminalAgent::ClaudeCode,
+                remembered: false
+            }
+        );
     }
 }

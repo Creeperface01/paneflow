@@ -292,7 +292,7 @@ pub(super) struct AgentRow {
     pub(super) active: bool,
     pub(super) status: AgentRowStatus,
     pub(super) details: AgentRowDetails,
-    pub(super) fork: Option<paneflow_fork::Dot>,
+    pub(super) fork: Option<super::fork_dot::Badge>,
 }
 
 pub(super) struct AgentRows {
@@ -464,7 +464,7 @@ pub(super) fn agent_rows(
                 && workspace.active_tab_idx() == candidate.tab_idx,
             status,
             details,
-            fork: session.fork_dot,
+            fork: super::fork_dot::Badge::of_session(session),
         })
     })
     .collect();
@@ -789,9 +789,9 @@ fn render_agent_group_member(
 }
 
 fn render_agent_status(row: &AgentRow, ui: crate::theme::UiColors) -> Option<AnyElement> {
-    if let Some(dot) = row.fork {
+    if let Some(badge) = row.fork {
         let key = format!("agent-{}", row.surface_id);
-        return Some(super::fork_dot::render_dot(dot, 1, &key, ui));
+        return Some(super::fork_dot::render_badge(badge, 1, &key, ui));
     }
     match row.status {
         AgentRowStatus::Lane(state) => Some(render_lane(
@@ -3291,13 +3291,13 @@ mod tests {
                     background,
                     AgentRank::Working,
                     AgentRowStatus::Lane(SidebarAgentState::Thinking),
-                    Some(paneflow_fork::Dot::Background)
+                    Some(super::fork_dot::Badge::live(paneflow_fork::Dot::Background))
                 ),
                 (
                     seen_green,
                     AgentRank::Idle,
                     AgentRowStatus::Silent,
-                    Some(paneflow_fork::Dot::Done)
+                    Some(super::fork_dot::Badge::live(paneflow_fork::Dot::Done))
                 ),
             ]
         );
@@ -3312,14 +3312,18 @@ mod tests {
         let selector = |name: &str, surface_id: u64| -> &'static str {
             Box::leak(format!("{name}-{surface_id}").into_boxed_str())
         };
-        for surface_id in [background, seen_green] {
+        for (surface_id, badge) in [
+            (background, "fork-dot-background"),
+            (seen_green, "fork-dot-done"),
+        ] {
             let row = cx
                 .debug_bounds(selector("agent-row", surface_id))
                 .expect("row");
             let status = cx
                 .debug_bounds(selector("agent-status", surface_id))
                 .expect("status");
-            assert_eq!(status.size.width, px(SIDEBAR_LANE_GLYPH_SIZE));
+            let drawn = cx.debug_bounds(badge).expect("badge");
+            assert!(close(drawn.size.width, status.size.width));
             assert!(close(
                 status.right(),
                 row.right() - px(SIDEBAR_ROW_PADDING_X)

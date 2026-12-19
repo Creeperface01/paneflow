@@ -127,8 +127,8 @@ pub(super) fn render_lane(
     tooltip: SharedString,
     ui: crate::theme::UiColors,
 ) -> AnyElement {
-    if let Some((dot, count)) = super::fork_dot::lane_dot(lane) {
-        return super::fork_dot::render_dot(dot, count, row_key, ui);
+    if let Some((badge, count)) = super::fork_dot::lane_dot(lane) {
+        return super::fork_dot::render_badge(badge, count, row_key, ui);
     }
     let (color, glyph) = lane_visual(lane, ui);
     let slot = div()
@@ -227,11 +227,11 @@ pub(super) fn render_lane_slot(
     }
 }
 
-const STATUS_BADGE_HEIGHT: f32 = 18.0;
-const STATUS_BADGE_PADDING_X: f32 = 6.0;
-const STATUS_BADGE_RADIUS: gpui::Pixels = px(6.0);
-const STATUS_BADGE_TINT_DARK: f32 = 0.16;
-const STATUS_BADGE_TINT_LIGHT: f32 = 0.08;
+pub(super) const STATUS_BADGE_HEIGHT: f32 = 18.0;
+pub(super) const STATUS_BADGE_PADDING_X: f32 = 6.0;
+pub(super) const STATUS_BADGE_RADIUS: gpui::Pixels = px(6.0);
+pub(super) const STATUS_BADGE_TINT_DARK: f32 = 0.16;
+pub(super) const STATUS_BADGE_TINT_LIGHT: f32 = 0.08;
 
 const COMET_TRAIL_DOT_SIZE: f32 = 3.0;
 const COMET_TRAIL_DOT_GAP: f32 = 1.0;
@@ -453,7 +453,10 @@ mod tests {
             state,
             count: 1,
             tint: None,
-            fork: Some(super::super::fork_dot::ForkMark { dot, idle }),
+            fork: Some(super::super::fork_dot::ForkMark {
+                badge: super::super::fork_dot::Badge::live(dot),
+                idle,
+            }),
         };
         let seen_green = marked(SidebarAgentState::Finished, paneflow_fork::Dot::Done, true);
         let white = marked(SidebarAgentState::Finished, paneflow_fork::Dot::New, true);
