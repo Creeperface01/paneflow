@@ -148,7 +148,7 @@ Ask Jan first, then do it together.
 5. Open it. Each Claude conversation resumes when its tab is opened, and one that was waiting at the quit shows its remembered badge until then. The very first start shows ⚪ Idle for every waiting tab, because the previous worker saved no last dots.
 6. Note the date, base tag and commit below.
 
-Installed on: 2026-12-19, base tag v0.20.0, commit 74b4544b, built with runtime_shaders.
+Installed on: 2026-12-19, base tag v0.20.0, commit 786940a2 (resume-on-open and badges), built with runtime_shaders. The previous build is kept at `~/Applications/PaneFlow-fork-previous.app`.
 
 ## Rebase onto a new release
 
