@@ -30,6 +30,12 @@ pub fn tool_specs() -> Vec<Value> {
         "idempotentHint": false,
         "openWorldHint": false
     });
+    let link_annotations = json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    });
     vec![
         json!({
             "name": "list_panes",
@@ -86,6 +92,32 @@ pub fn tool_specs() -> Vec<Value> {
                     "submit": { "type": "boolean", "default": false, "description": "Press Enter after the text so the target agent starts a turn; the result reports whether it did." }
                 },
                 "required": ["target", "text"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "link_jira_issue",
+            "description": "Tell PaneFlow which Jira issue the work in your pane is about, so its tab shows the issue. Call it when the user hands you an issue (a key such as PROJ-123, or its URL) and when you start working on one. Don't call it for an issue that is only mentioned in passing.",
+            "annotations": link_annotations.clone(),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Jira issue key (PROJ-123) or its browse URL." }
+                },
+                "required": ["key"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "link_pull_request",
+            "description": "Tell PaneFlow which GitHub pull request the work in your pane belongs to, so its tab shows it. Call it right after gh pr create prints the PR URL, and when you are asked to work on, review or fix an existing pull request. Don't call it for a PR that is only mentioned in passing.",
+            "annotations": link_annotations,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "minLength": 1, "maxLength": 300, "description": "Pull request URL, e.g. https://github.com/owner/repo/pull/123." }
+                },
+                "required": ["url"],
                 "additionalProperties": false
             }
         }),
@@ -153,6 +185,32 @@ impl WritePaneArgs {
     }
 }
 
+struct LinkJiraArgs {
+    key: String,
+}
+
+impl LinkJiraArgs {
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let args = Arguments::parse(arguments, &["key"])?;
+        Ok(Self {
+            key: args.required("key")?,
+        })
+    }
+}
+
+struct LinkPullRequestArgs {
+    url: String,
+}
+
+impl LinkPullRequestArgs {
+    fn parse(arguments: &Value) -> Result<Self, String> {
+        let args = Arguments::parse(arguments, &["url"])?;
+        Ok(Self {
+            url: args.required("url")?,
+        })
+    }
+}
+
 struct Arguments<'a>(&'a Map<String, Value>);
 
 impl<'a> Arguments<'a> {
@@ -200,6 +258,11 @@ pub fn dispatch_call<T: IpcTransport + ?Sized>(
         "write_pane" => {
             WritePaneArgs::parse(&call.arguments).and_then(|args| write_pane(args, bridge))
         }
+        "link_jira_issue" => {
+            LinkJiraArgs::parse(&call.arguments).and_then(|args| link(bridge, "jira", &args.key))
+        }
+        "link_pull_request" => LinkPullRequestArgs::parse(&call.arguments)
+            .and_then(|args| link(bridge, "pr", &args.url)),
         other => return Err(format!("unknown tool: {other}")),
     };
     Ok(tool_result(outcome))
@@ -287,6 +350,25 @@ fn write_pane<T: IpcTransport + ?Sized>(
             .get("message")
             .and_then(Value::as_str)
             .map_or_else(|| result.to_string(), str::to_string)),
+    }
+}
+
+fn link<T: IpcTransport + ?Sized>(
+    bridge: &Bridge<'_, T>,
+    kind: &'static str,
+    value: &str,
+) -> Result<String, String> {
+    let result = bridge
+        .fork_link(kind, value)
+        .map_err(|error| error.to_string())?;
+    let linked = result
+        .get("linked")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Paneflow IPC fork.link returned no linked value: {result}"))?;
+    if result.get("added").and_then(Value::as_bool) == Some(true) {
+        Ok(format!("Linked {linked} to this PaneFlow tab."))
+    } else {
+        Ok(format!("{linked} is already linked to this PaneFlow tab."))
     }
 }
 
@@ -429,7 +511,7 @@ mod tests {
         assert!(
             sizes.contains(&format!(
                 "is {} bytes",
-                serde_json::to_vec(&tools[4]).unwrap().len()
+                serde_json::to_vec(&tools[6]).unwrap().len()
             )),
             "{sizes}"
         );
@@ -449,6 +531,15 @@ mod tests {
                         "readOnlyHint": false,
                         "destructiveHint": true,
                         "idempotentHint": false,
+                        "openWorldHint": false
+                    })
+                ),
+                "link_jira_issue" | "link_pull_request" => assert_eq!(
+                    *annotations,
+                    json!({
+                        "readOnlyHint": false,
+                        "destructiveHint": false,
+                        "idempotentHint": true,
                         "openWorldHint": false
                     })
                 ),
@@ -537,6 +628,103 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("PANEFLOW_SESSION_ID"));
+    }
+
+    fn link_bridge<'a>(
+        transport: &'a FakeTransport,
+        session: Option<&str>,
+    ) -> Bridge<'a, FakeTransport> {
+        Bridge::new(transport, BridgeScope::All)
+            .with_writer(session.map(str::to_string), crate::bridge::HostLink::Shared)
+    }
+
+    #[test]
+    fn link_jira_issue_sends_the_calling_session_and_the_key() {
+        let transport = FakeTransport::new().with(
+            "fork.link",
+            json!({"linked": "CXM-7", "kind": "jira", "added": true, "tab": "work"}),
+        );
+        let bridge = link_bridge(&transport, Some("0a9e5266"));
+        let result = call(
+            &json!({"name": "link_jira_issue", "arguments": {"key": "cxm-7"}}),
+            &bridge,
+        );
+        assert_eq!(result["isError"], false, "{result}");
+        assert_eq!(
+            result["content"][0]["text"],
+            "Linked CXM-7 to this PaneFlow tab."
+        );
+        assert_eq!(
+            transport.last_params("fork.link").unwrap(),
+            json!({"scope_session": "0a9e5266", "kind": "jira", "value": "cxm-7"})
+        );
+
+        let transport = FakeTransport::new().with(
+            "fork.link",
+            json!({"linked": "CXM-7", "kind": "jira", "added": false, "tab": "work"}),
+        );
+        let bridge = link_bridge(&transport, Some("0a9e5266"));
+        let result = call(
+            &json!({"name": "link_jira_issue", "arguments": {"key": "CXM-7"}}),
+            &bridge,
+        );
+        assert_eq!(
+            result["content"][0]["text"],
+            "CXM-7 is already linked to this PaneFlow tab."
+        );
+    }
+
+    #[test]
+    fn link_pull_request_sends_the_url() {
+        let transport = FakeTransport::new().with(
+            "fork.link",
+            json!({"linked": "https://github.com/o/r/pull/3", "kind": "pr", "added": true, "tab": "work"}),
+        );
+        let bridge = link_bridge(&transport, Some("0a9e5266"));
+        let result = call(
+            &json!({"name": "link_pull_request", "arguments": {"url": "https://github.com/o/r/pull/3"}}),
+            &bridge,
+        );
+        assert_eq!(
+            result["content"][0]["text"],
+            "Linked https://github.com/o/r/pull/3 to this PaneFlow tab."
+        );
+        assert_eq!(
+            transport.last_params("fork.link").unwrap(),
+            json!({"scope_session": "0a9e5266", "kind": "pr", "value": "https://github.com/o/r/pull/3"})
+        );
+    }
+
+    #[test]
+    fn a_link_without_a_calling_session_is_a_scope_error() {
+        let transport = FakeTransport::new();
+        let bridge = link_bridge(&transport, None);
+        let result = call(
+            &json!({"name": "link_jira_issue", "arguments": {"key": "CXM-7"}}),
+            &bridge,
+        );
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("link tools need PANEFLOW_SESSION_ID: run Claude inside a PaneFlow pane"));
+        assert!(transport.last_params("fork.link").is_none());
+    }
+
+    #[test]
+    fn a_refused_link_is_a_tool_error_carrying_the_app_message() {
+        let transport =
+            FakeTransport::new().with_err("fork.link", "not a GitHub pull request URL: x");
+        let bridge = link_bridge(&transport, Some("0a9e5266"));
+        let result = call(
+            &json!({"name": "link_pull_request", "arguments": {"url": "x"}}),
+            &bridge,
+        );
+        assert_eq!(result["isError"], true);
+        assert!(result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a GitHub pull request URL: x"));
     }
 
     #[test]

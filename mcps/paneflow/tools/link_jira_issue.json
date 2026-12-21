@@ -1,0 +1,25 @@
+{
+  "annotations": {
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "readOnlyHint": false
+  },
+  "description": "Tell PaneFlow which Jira issue the work in your pane is about, so its tab shows the issue. Call it when the user hands you an issue (a key such as PROJ-123, or its URL) and when you start working on one. Don't call it for an issue that is only mentioned in passing.",
+  "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "key": {
+        "description": "Jira issue key (PROJ-123) or its browse URL.",
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "key"
+    ],
+    "type": "object"
+  },
+  "name": "link_jira_issue"
+}

@@ -82,6 +82,14 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/app/event_handlers/mod.rs` | `handle_terminal_event`, the `AgentSessionChanged` arm (second change) | Calls `fork_links_note_terminal` after `fork_agent_session_changed`: lands a held launch link on the pane's conversation and carries links over when a pane starts a new conversation |
 | `src-app/src/app/ipc_handler/mod.rs` | module list, `mod fork_link`; `handle_ipc`, the `"fork.link"` arm | Declares the fork's IPC module and routes `fork.link` to `fork_handle_link` |
 | `src-app/src/app/ipc_handler/gates.rs` | `capabilities_value` | Lists `fork.link` among the methods |
+| `crates/paneflow-mcp/src/tools.rs` | `tool_specs`, `dispatch_call`, `link`, `LinkJiraArgs`, `LinkPullRequestArgs`, `mod tests` | The `link_jira_issue` and `link_pull_request` tools, with their tests; the fixture test indexing `tools[6]` counts the two new tools |
+| `crates/paneflow-mcp/src/bridge.rs` | `Bridge::fork_link` (new) | Sends `fork.link` to the app with the calling session |
+| `crates/paneflow-mcp/src/mcp.rs` | `INSTRUCTIONS` | One sentence naming the two link tools |
+| `crates/paneflow-mcp-install/src/integrations.rs` | `EMBEDDED_SKILLS`, `install_skills`, `remove_skills`, `skill_path`, `named_skill_record`, `versioned_skill`, `write_named_skill_record`; `mod tests`: `the_links_skill_is_installed_next_to_the_conductor_skill` | Installs and removes every embedded skill, the conductor skill and `paneflow-links`, each with its own version line and record; the conductor-named helpers stay for the tests |
+
+### Claude permissions
+
+Allow `mcp__paneflow__link_jira_issue` and `mcp__paneflow__link_pull_request` in Claude's permissions, or Claude asks before each link. The tools only change the calling pane's own tab.
 
 ## Dev build
 

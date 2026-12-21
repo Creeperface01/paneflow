@@ -188,6 +188,19 @@ impl<'a, T: IpcTransport + ?Sized> Bridge<'a, T> {
             })
     }
 
+    pub fn fork_link(&self, kind: &'static str, value: &str) -> Result<Value, BridgeError> {
+        let source = self.source.clone().ok_or_else(|| {
+            BridgeError::Scope(
+                "link tools need PANEFLOW_SESSION_ID: run Claude inside a PaneFlow pane"
+                    .to_string(),
+            )
+        })?;
+        self.call(
+            "fork.link",
+            json!({ "scope_session": source, "kind": kind, "value": value }),
+        )
+    }
+
     pub fn write_pane(
         &self,
         surface_id: u64,

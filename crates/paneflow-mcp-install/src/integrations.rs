@@ -37,6 +37,12 @@ const SHARED_DIRECTORY_ADOPTION: &str = "a config directory shared with another 
 pub(crate) const FORCE_FLAG: &str = "--force";
 const CONDUCTOR_SKILL: &str = "paneflow-conductor";
 const CONDUCTOR_SKILL_SOURCE: &str = include_str!("../../../skills/paneflow-conductor/SKILL.md");
+const LINKS_SKILL: &str = "paneflow-links";
+const LINKS_SKILL_SOURCE: &str = include_str!("../../../skills/paneflow-links/SKILL.md");
+const EMBEDDED_SKILLS: [(&str, &str); 2] = [
+    (CONDUCTOR_SKILL, CONDUCTOR_SKILL_SOURCE),
+    (LINKS_SKILL, LINKS_SKILL_SOURCE),
+];
 const HOOK_HELPER: &str = "paneflow-ai-hook";
 const MCP_HELPER: &str = "paneflow-mcp";
 const EXE_SUFFIX: &str = if cfg!(windows) { ".exe" } else { "" };
@@ -218,16 +224,25 @@ impl ConfigPaths {
         })
     }
 
-    fn conductor_skill(&self, runtime: &Runtime) -> Option<PathBuf> {
+    fn skill_path(&self, runtime: &Runtime, name: &str) -> Option<PathBuf> {
         let skills = match runtime.integration.skills_dir? {
             RuntimeSkillsDir::Claude => &self.claude_skills,
         };
-        Some(skills.join(CONDUCTOR_SKILL).join("SKILL.md"))
+        Some(skills.join(name).join("SKILL.md"))
     }
 
+    #[cfg(test)]
+    fn conductor_skill(&self, runtime: &Runtime) -> Option<PathBuf> {
+        self.skill_path(runtime, CONDUCTOR_SKILL)
+    }
+
+    fn named_skill_record(&self, slug: &str, name: &str) -> PathBuf {
+        self.marker_dir.join(format!("{slug}.{name}.json"))
+    }
+
+    #[cfg(test)]
     fn skill_record(&self, slug: &str) -> PathBuf {
-        self.marker_dir
-            .join(format!("{slug}.{CONDUCTOR_SKILL}.json"))
+        self.named_skill_record(slug, CONDUCTOR_SKILL)
     }
 
     fn marker(&self, slug: &str) -> PathBuf {
@@ -550,12 +565,17 @@ fn install_integration_at(
     }
     write_marker(paths, runtime.slug, adopted_from)?;
     let mut status = status_for(runtime, Some(paths));
-    status.notes.extend(install_conductor_skill(paths, runtime));
+    status.notes.extend(install_skills(paths, runtime));
     Ok(status)
 }
 
+#[cfg(test)]
 fn versioned_conductor_skill() -> String {
-    let body = CONDUCTOR_SKILL_SOURCE.replace("\r\n", "\n");
+    versioned_skill(CONDUCTOR_SKILL_SOURCE)
+}
+
+fn versioned_skill(source: &str) -> String {
+    let body = source.replace("\r\n", "\n");
     let version = format!(
         "metadata:\n  paneflow-version: \"{}\"\n---\n",
         env!("CARGO_PKG_VERSION")
@@ -576,8 +596,8 @@ fn fingerprint(bytes: &[u8]) -> String {
         .collect()
 }
 
-fn recorded_skill_fingerprint(paths: &ConfigPaths, slug: &str) -> Option<String> {
-    let record = std::fs::read(paths.skill_record(slug)).ok()?;
+fn recorded_skill_fingerprint(paths: &ConfigPaths, slug: &str, name: &str) -> Option<String> {
+    let record = std::fs::read(paths.named_skill_record(slug, name)).ok()?;
     serde_json::from_slice::<Value>(&record)
         .ok()?
         .get("sha256")?
@@ -585,19 +605,32 @@ fn recorded_skill_fingerprint(paths: &ConfigPaths, slug: &str) -> Option<String>
         .map(str::to_owned)
 }
 
-fn install_conductor_skill(paths: &ConfigPaths, runtime: &Runtime) -> Option<String> {
-    let target = paths.conductor_skill(runtime)?;
-    let skill = versioned_conductor_skill();
+fn install_skills(paths: &ConfigPaths, runtime: &Runtime) -> Option<String> {
+    let notes: Vec<String> = EMBEDDED_SKILLS
+        .iter()
+        .filter_map(|(name, source)| install_skill(paths, runtime, name, source))
+        .collect();
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+fn install_skill(
+    paths: &ConfigPaths,
+    runtime: &Runtime,
+    name: &str,
+    source: &str,
+) -> Option<String> {
+    let target = paths.skill_path(runtime, name)?;
+    let skill = versioned_skill(source);
     let result = match std::fs::read(&target) {
         Ok(existing) if existing == skill.as_bytes() => Ok(None),
         Ok(existing)
-            if recorded_skill_fingerprint(paths, runtime.slug)
+            if recorded_skill_fingerprint(paths, runtime.slug, name)
                 .is_some_and(|recorded| recorded == fingerprint(&existing)) =>
         {
             io::write_atomic(&target, skill.as_bytes()).map(|()| None)
         }
         Ok(_) => Ok(Some(format!(
-            "{}: kept your modified {CONDUCTOR_SKILL} skill; delete it and install again for the {} copy",
+            "{}: kept your modified {name} skill; delete it and install again for the {} copy",
             target.display(),
             env!("CARGO_PKG_VERSION")
         ))),
@@ -608,20 +641,31 @@ fn install_conductor_skill(paths: &ConfigPaths, runtime: &Runtime) -> Option<Str
     };
     let result = result.and_then(|note| {
         if note.is_none() {
-            write_skill_record(paths, runtime.slug, &target, skill.as_bytes())?;
+            write_named_skill_record(paths, runtime.slug, name, &target, skill.as_bytes())?;
         }
         Ok(note)
     });
     result.unwrap_or_else(|error| {
         Some(format!(
-            "{}: the {CONDUCTOR_SKILL} skill was not installed: {error:#}",
+            "{}: the {name} skill was not installed: {error:#}",
             target.display()
         ))
     })
 }
 
+#[cfg(test)]
 fn write_skill_record(paths: &ConfigPaths, slug: &str, target: &Path, skill: &[u8]) -> Result<()> {
-    let record = paths.skill_record(slug);
+    write_named_skill_record(paths, slug, CONDUCTOR_SKILL, target, skill)
+}
+
+fn write_named_skill_record(
+    paths: &ConfigPaths,
+    slug: &str,
+    name: &str,
+    target: &Path,
+    skill: &[u8],
+) -> Result<()> {
+    let record = paths.named_skill_record(slug, name);
     refuse_symlink(&record)?;
     let value = json!({
         "schema": 1,
@@ -633,15 +677,28 @@ fn write_skill_record(paths: &ConfigPaths, slug: &str, target: &Path, skill: &[u
     Ok(())
 }
 
-fn remove_conductor_skill(paths: &ConfigPaths, runtime: &Runtime) -> Result<Option<String>> {
-    let Some(target) = paths.conductor_skill(runtime) else {
+fn remove_skills(paths: &ConfigPaths, runtime: &Runtime) -> Result<Option<String>> {
+    let mut notes = Vec::new();
+    for (name, source) in EMBEDDED_SKILLS {
+        notes.extend(remove_skill(paths, runtime, name, source)?);
+    }
+    Ok((!notes.is_empty()).then(|| notes.join("; ")))
+}
+
+fn remove_skill(
+    paths: &ConfigPaths,
+    runtime: &Runtime,
+    name: &str,
+    source: &str,
+) -> Result<Option<String>> {
+    let Some(target) = paths.skill_path(runtime, name) else {
         return Ok(None);
     };
-    let record = paths.skill_record(runtime.slug);
+    let record = paths.named_skill_record(runtime.slug, name);
     let note = match std::fs::read(&target) {
         Ok(existing)
-            if existing == versioned_conductor_skill().as_bytes()
-                || recorded_skill_fingerprint(paths, runtime.slug)
+            if existing == versioned_skill(source).as_bytes()
+                || recorded_skill_fingerprint(paths, runtime.slug, name)
                     .is_some_and(|recorded| recorded == fingerprint(&existing)) =>
         {
             std::fs::remove_file(&target)
@@ -652,7 +709,7 @@ fn remove_conductor_skill(paths: &ConfigPaths, runtime: &Runtime) -> Result<Opti
             None
         }
         Ok(_) => Some(format!(
-            "{}: kept your modified {CONDUCTOR_SKILL} skill",
+            "{}: kept your modified {name} skill",
             target.display()
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -799,7 +856,7 @@ fn remove_integration_at(paths: &ConfigPaths, slug: &str) -> Result<IntegrationS
         _ => bail!("{} offers detection only", runtime.label),
     }
     paths.mcp_writer(runtime)?.uninstall()?;
-    let skill_note = remove_conductor_skill(paths, runtime)?;
+    let skill_note = remove_skills(paths, runtime)?;
     let marker = paths.marker(runtime.slug);
     if let Err(error) = std::fs::remove_file(&marker) {
         if error.kind() != std::io::ErrorKind::NotFound {
@@ -2105,6 +2162,43 @@ mod tests {
         assert!(removed.notes.is_empty(), "{:?}", removed.notes);
         assert!(!skill.exists());
         assert!(!paths.skill_record("claude-code").exists());
+    }
+
+    #[test]
+    fn the_links_skill_is_installed_next_to_the_conductor_skill() {
+        let (_directory, paths, binaries) = fixture();
+        let status = install_claude(&paths, &binaries);
+        assert!(status.notes.is_empty(), "{:?}", status.notes);
+        let links = paths.claude_skills.join(LINKS_SKILL).join("SKILL.md");
+        let skill = std::fs::read_to_string(&links).expect("links skill");
+        let frontmatter = skill
+            .strip_prefix("---\n")
+            .and_then(|rest| rest.split_once("\n---\n"))
+            .expect("frontmatter")
+            .0;
+        assert!(
+            frontmatter.starts_with("name: paneflow-links\n"),
+            "{frontmatter}"
+        );
+        assert!(
+            frontmatter.contains(&format!(
+                "  paneflow-version: \"{}\"",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{frontmatter}"
+        );
+        assert!(conductor_skill_path(&paths).is_file());
+        assert!(paths
+            .named_skill_record("claude-code", LINKS_SKILL)
+            .is_file());
+
+        let removed = remove_integration_at(&paths, "claude-code").expect("remove");
+        assert!(removed.notes.is_empty(), "{:?}", removed.notes);
+        assert!(!links.exists());
+        assert!(!conductor_skill_path(&paths).exists());
+        assert!(!paths
+            .named_skill_record("claude-code", LINKS_SKILL)
+            .exists());
     }
 
     #[test]

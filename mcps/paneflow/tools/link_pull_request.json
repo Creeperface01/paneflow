@@ -1,0 +1,25 @@
+{
+  "annotations": {
+    "destructiveHint": false,
+    "idempotentHint": true,
+    "openWorldHint": false,
+    "readOnlyHint": false
+  },
+  "description": "Tell PaneFlow which GitHub pull request the work in your pane belongs to, so its tab shows it. Call it right after gh pr create prints the PR URL, and when you are asked to work on, review or fix an existing pull request. Don't call it for a PR that is only mentioned in passing.",
+  "inputSchema": {
+    "additionalProperties": false,
+    "properties": {
+      "url": {
+        "description": "Pull request URL, e.g. https://github.com/owner/repo/pull/123.",
+        "maxLength": 300,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "url"
+    ],
+    "type": "object"
+  },
+  "name": "link_pull_request"
+}
