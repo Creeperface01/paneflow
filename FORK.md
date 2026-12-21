@@ -97,7 +97,8 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `crates/paneflow-host/src/env.rs` | `INHERITED_AGENT_SESSION_ENV` | Lists `PANEFLOW_JIRA_API_TOKEN`, so a token in PaneFlow's own environment is stripped from every pane, agent and child env (host and app spawns, the spawn-env retain, `is_forbidden_child_env_key`); the app still reads it at startup |
 | `src-app/src/launch.rs` | `desktop_logger` (new), `REQUEST_BYTE_DUMP_TARGETS` (new), `run`; `mod tests`: `no_log_filter_turns_on_the_request_byte_dump` | Builds the desktop logger from `RUST_LOG` or the default, then caps `ureq_proto` and `ureq_proto::util` at Debug, never raising them, so no filter turns on ureq-proto's trace-level dump of request bytes, which carries the Jira `Authorization` header |
 | `src-app/src/app/sidebar/mod.rs` | module list, `pub(crate) mod fork_chips` | Declares the tab chips module; `pub(crate)` so `ForkLinks` can hold its `ChipMenu` |
-| `src-app/src/app/sidebar/tab_row.rs` | `render_tab_row` | Builds the tab's Jira issue and pull request chips (`fork_render_tab_chips`) and puts them, then the diffstat, in one right-aligned row (`fork_chips::trailing`), so a long title truncates before the chips do |
+| `src-app/src/app/sidebar/tab_row.rs` | `render_tab_row` | Builds the tab's chip line (`fork_tab_chip_line`), wraps the title in its probe (`TabChipLine::title`) and hands the title row and the diffstat to `TabChipLine::line`, which places the chips, then the diffstat, right-aligned in the width the row leaves: a long title truncates before the chips do, the chips shrink to a count below a minimum title, and nothing reaches under the status badge or the close button. A tab without links keeps upstream's layout |
+| `src-app/src/app/workspace_ops/mod.rs` | `dismiss_transient_surfaces` | Closes the tab chip dropdown (`fork_links.chip_menu`) with every other transient menu |
 
 ### Claude permissions
 

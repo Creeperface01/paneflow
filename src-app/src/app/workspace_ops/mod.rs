@@ -460,6 +460,7 @@ impl PaneFlowApp {
         self.diff_dock.tab_menu = None;
         self.diff_dock.crumb_menu = None;
         self.usage.close();
+        self.fork_links.chip_menu = None;
     }
 
     pub(crate) fn active_workspace(&self) -> Option<&Workspace> {

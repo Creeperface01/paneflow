@@ -206,16 +206,16 @@ impl PaneFlowApp {
                 this.close_workspace_tab(at_ws, at_tab, window, cx);
             }
         });
-        let chips = self.fork_render_tab_chips(ws, tab, content_width, ui, cx);
+        let chips = self.fork_tab_chip_line(ws, tab, ui, cx);
         let title_main = div()
             .when(!indent_guide && !grouped_by_status, |row| {
                 row.child(div().flex_none().w(px(SIDEBAR_FOLDER_SLOT_WIDTH)))
             })
-            .child(sidebar_title_with_trailing(
+            .child(chips.title(sidebar_title_with_trailing(
                 titled,
                 branch,
                 SIDEBAR_BRANCH_GAP,
-            ))
+            )))
             .when(!detached_panes.is_empty(), |titled| {
                 titled.child(
                     sidebar_action_button(
@@ -241,8 +241,8 @@ impl PaneFlowApp {
                         cx.stop_propagation();
                     }),
                 )
-            })
-            .children(fork_chips::trailing(diffstat, chips));
+            });
+        let title_main = chips.line(title_main, diffstat);
 
         let title_tooltip = (!is_renaming
             && row_name.chars().count() > SIDEBAR_TITLE_TOOLTIP_MIN_CHARS)

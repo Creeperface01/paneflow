@@ -1,9 +1,12 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Role, SharedString, Stateful, StatefulInteractiveElement, Styled, deferred, div,
-    point, prelude::FluentBuilder, px, svg,
+    AnyElement, App, AvailableSpace, Bounds, ClickEvent, ContentMask, Context, Element, ElementId,
+    FontWeight, GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, LayoutId,
+    Length, MouseButton, ParentElement, Pixels, Role, SharedString, Size, Stateful,
+    StatefulInteractiveElement, Style, Styled, Window, deferred, div, point,
+    prelude::FluentBuilder, px, size, svg,
 };
 use paneflow_fork::{JiraKey, LinkValue, PrUrl};
 
@@ -11,14 +14,14 @@ use super::lane::{
     STATUS_BADGE_HEIGHT, STATUS_BADGE_PADDING_X, STATUS_BADGE_RADIUS, STATUS_BADGE_TINT_DARK,
     STATUS_BADGE_TINT_LIGHT,
 };
-use super::{SIDEBAR_ROW_LINE_HEIGHT, sidebar_glyph_top};
+use super::{SIDEBAR_ROW_LINE_HEIGHT, SIDEBAR_TITLE_ROW_GAP, sidebar_glyph_top};
 use crate::PaneFlowApp;
 use crate::app::pull_request::PrState;
 use crate::ui_primitives::TooltipDelayExt;
 use crate::ui_primitives::action_menu::{ActionMenu, MenuElement, MenuGlyph, MenuItem};
 use crate::workspace::{Tab, Workspace};
 
-pub(super) const CHIP_COMPACT_BELOW_ROW_WIDTH: f32 = 320.0;
+const CHIP_MIN_TITLE_WIDTH: f32 = 48.0;
 const CHIP_GAP: f32 = 4.;
 const CHIP_GLYPH_GAP: f32 = 4.;
 const JIRA_GLYPH_SIDE: f32 = 8.;
@@ -44,10 +47,60 @@ pub(crate) enum ChipKind {
     Pr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AnchorState {
+    #[default]
+    Opening,
+    Shown,
+    Lost,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MenuAnchor(Rc<Cell<AnchorState>>);
+
+impl MenuAnchor {
+    fn live(&self) -> bool {
+        self.0.get() != AnchorState::Lost
+    }
+
+    fn is(&self, other: &MenuAnchor) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    fn keeps(&self, drawn_last_frame: bool) -> bool {
+        let kept = match self.0.get() {
+            AnchorState::Opening => true,
+            AnchorState::Shown => drawn_last_frame,
+            AnchorState::Lost => false,
+        };
+        self.0.set(if kept {
+            AnchorState::Shown
+        } else {
+            AnchorState::Lost
+        });
+        kept
+    }
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct ChipMenu {
-    pub tab_id: u64,
-    pub kind: ChipKind,
+    tab_id: u64,
+    kind: ChipKind,
+    anchor: MenuAnchor,
+}
+
+impl ChipMenu {
+    fn new(tab_id: u64, kind: ChipKind) -> Self {
+        Self {
+            tab_id,
+            kind,
+            anchor: MenuAnchor::default(),
+        }
+    }
+
+    fn lost(&self, tab_id: u64, kind: ChipKind) -> bool {
+        self.tab_id == tab_id && self.kind == kind && !self.anchor.live()
+    }
 }
 
 pub(super) struct JiraChipItem {
@@ -98,8 +151,17 @@ impl TabChips {
     }
 }
 
-fn chips_compact(content_width: f32) -> bool {
-    content_width < CHIP_COMPACT_BELOW_ROW_WIDTH
+fn chips_compact(available: f32, head: f32, title: f32, full_cluster: f32) -> bool {
+    let fixed = (head - title).max(0.);
+    let title_floor = title.min(CHIP_MIN_TITLE_WIDTH);
+    available < fixed + title_floor + SIDEBAR_TITLE_ROW_GAP + full_cluster
+}
+
+fn place_line(available: f32, head: f32, title: f32, cluster: f32) -> (f32, f32) {
+    let fixed = (head - title).max(0.);
+    let head_width = head.min((available - SIDEBAR_TITLE_ROW_GAP - cluster).max(fixed));
+    let cluster_left = (head_width + SIDEBAR_TITLE_ROW_GAP).max(available - cluster);
+    (head_width, cluster_left)
 }
 
 pub(super) fn chip_label(kind: ChipKind, count: usize, first: &str, compact: bool) -> String {
@@ -184,22 +246,328 @@ pub(super) fn chip_tooltip(chips: &TabChips, kind: ChipKind) -> String {
     }
 }
 
-pub(super) fn trailing(diffstat: Option<AnyElement>, chips: Vec<AnyElement>) -> Option<AnyElement> {
-    if diffstat.is_none() && chips.is_empty() {
-        return None;
+type TitleProbe = Rc<Cell<Option<LayoutId>>>;
+
+struct LayoutProbe {
+    child: AnyElement,
+    layout: TitleProbe,
+}
+
+impl Element for LayoutProbe {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
     }
-    Some(
-        div()
-            .flex_none()
-            .ml_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(CHIP_GAP))
-            .children(chips)
-            .children(diffstat)
-            .into_any_element(),
-    )
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let layout = self.child.request_layout(window, cx);
+        self.layout.set(Some(layout));
+        (layout, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+struct ChipPair {
+    full: AnyElement,
+    compact: AnyElement,
+}
+
+struct ChipLineMenu {
+    chip: usize,
+    anchor: MenuAnchor,
+    element: AnyElement,
+}
+
+pub(super) struct TabChipLine {
+    tab_id: u64,
+    title: TitleProbe,
+    chips: Vec<ChipPair>,
+    menu: Option<ChipLineMenu>,
+}
+
+impl TabChipLine {
+    pub(super) fn title(&self, title: impl IntoElement) -> AnyElement {
+        LayoutProbe {
+            child: title.into_any_element(),
+            layout: self.title.clone(),
+        }
+        .into_any_element()
+    }
+
+    pub(super) fn line(self, head: gpui::Div, diffstat: Option<AnyElement>) -> gpui::Div {
+        if self.chips.is_empty() {
+            return head.children(diffstat.map(|chip| div().flex_none().ml_auto().child(chip)));
+        }
+        div().child(ChipLine {
+            id: ElementId::from(SharedString::from(format!(
+                "fork-chip-line-{}",
+                self.tab_id
+            ))),
+            head: head
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(SIDEBAR_TITLE_ROW_GAP))
+                .max_w_full()
+                .into_any_element(),
+            title: self.title,
+            chips: self.chips,
+            diffstat,
+            menu: self.menu,
+        })
+    }
+}
+
+struct ChipLine {
+    id: ElementId,
+    head: AnyElement,
+    title: TitleProbe,
+    chips: Vec<ChipPair>,
+    diffstat: Option<AnyElement>,
+    menu: Option<ChipLineMenu>,
+}
+
+struct ChipLineSizes {
+    head: Size<Pixels>,
+    title: Pixels,
+    full: Vec<Size<Pixels>>,
+    compact: Vec<Size<Pixels>>,
+    diffstat: Option<Size<Pixels>>,
+}
+
+fn natural_space() -> Size<AvailableSpace> {
+    size(AvailableSpace::MaxContent, AvailableSpace::MinContent)
+}
+
+fn cluster_width(chips: &[Size<Pixels>], diffstat: Option<Size<Pixels>>) -> f32 {
+    chips
+        .iter()
+        .map(|chip| chip.width.as_f32())
+        .chain(diffstat.map(|diffstat| diffstat.width.as_f32()))
+        .enumerate()
+        .map(|(index, width)| if index == 0 { width } else { CHIP_GAP + width })
+        .sum()
+}
+
+impl Element for ChipLine {
+    type RequestLayoutState = ChipLineSizes;
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ChipLineSizes) {
+        let head = self.head.layout_as_root(natural_space(), window, cx);
+        let title = self
+            .title
+            .get()
+            .map_or(px(0.), |layout| window.layout_bounds(layout).size.width);
+        let full: Vec<_> = self
+            .chips
+            .iter_mut()
+            .map(|chip| chip.full.layout_as_root(natural_space(), window, cx))
+            .collect();
+        let compact: Vec<_> = self
+            .chips
+            .iter_mut()
+            .map(|chip| chip.compact.layout_as_root(natural_space(), window, cx))
+            .collect();
+        let diffstat = self
+            .diffstat
+            .as_mut()
+            .map(|diffstat| diffstat.layout_as_root(natural_space(), window, cx));
+        let menu = &self.menu;
+        let keeps_menu = match global_id {
+            Some(id) => window.with_element_state::<bool, _>(id, |drawn, _| {
+                let kept = menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.anchor.keeps(drawn.unwrap_or(false)));
+                (kept, kept)
+            }),
+            None => menu.is_some(),
+        };
+        if !keeps_menu {
+            self.menu = None;
+        }
+        if let Some(menu) = self.menu.as_mut() {
+            menu.element.layout_as_root(natural_space(), window, cx);
+        }
+        let natural_width =
+            head.width + px(SIDEBAR_TITLE_ROW_GAP) + px(cluster_width(&full, diffstat));
+        let natural_height = full
+            .iter()
+            .chain(compact.iter())
+            .chain(diffstat.iter())
+            .fold(head.height, |tallest, slot| tallest.max(slot.height));
+        let style = Style {
+            flex_grow: 1.,
+            flex_shrink: 1.,
+            min_size: size(px(0.).into(), Length::Auto),
+            ..Default::default()
+        };
+        let layout_id = window.request_measured_layout(style, move |known, _, _, _| {
+            size(
+                known.width.unwrap_or(natural_width),
+                known.height.unwrap_or(natural_height),
+            )
+        });
+        (
+            layout_id,
+            ChipLineSizes {
+                head,
+                title,
+                full,
+                compact,
+                diffstat,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        sizes: &mut ChipLineSizes,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let available = bounds.size.width.as_f32();
+        let head = sizes.head.width.as_f32();
+        let title = sizes.title.as_f32();
+        let compact = chips_compact(
+            available,
+            head,
+            title,
+            cluster_width(&sizes.full, sizes.diffstat),
+        );
+        let chip_sizes = if compact { &sizes.compact } else { &sizes.full };
+        let (head_width, cluster_left) = place_line(
+            available,
+            head,
+            title,
+            cluster_width(chip_sizes, sizes.diffstat),
+        );
+        let middle = |height: Pixels| bounds.origin.y + (bounds.size.height - height) / 2.;
+        let menu_chip = self.menu.as_ref().map(|menu| menu.chip);
+        let mut menu_origin = None;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let head_size = if px(head_width) < sizes.head.width {
+                self.head.layout_as_root(
+                    size(
+                        AvailableSpace::Definite(px(head_width)),
+                        AvailableSpace::MinContent,
+                    ),
+                    window,
+                    cx,
+                )
+            } else {
+                sizes.head
+            };
+            self.head
+                .prepaint_at(point(bounds.origin.x, middle(head_size.height)), window, cx);
+            let mut left = bounds.origin.x + px(cluster_left);
+            for (index, (chip, natural)) in self.chips.iter_mut().zip(chip_sizes).enumerate() {
+                let top = middle(natural.height);
+                let element = if compact {
+                    &mut chip.compact
+                } else {
+                    &mut chip.full
+                };
+                element.prepaint_at(point(left, top), window, cx);
+                left += natural.width;
+                if menu_chip == Some(index) {
+                    menu_origin = Some(point(left, top));
+                }
+                left += px(CHIP_GAP);
+            }
+            if let (Some(diffstat), Some(natural)) = (self.diffstat.as_mut(), sizes.diffstat) {
+                diffstat.prepaint_at(point(left, middle(natural.height)), window, cx);
+            }
+        });
+        match (self.menu.as_mut(), menu_origin) {
+            (Some(menu), Some(origin)) => {
+                menu.element.prepaint_at(origin, window, cx);
+            }
+            _ => self.menu = None,
+        }
+        compact
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut ChipLineSizes,
+        compact: &mut bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            self.head.paint(window, cx);
+            for chip in &mut self.chips {
+                if *compact {
+                    chip.compact.paint(window, cx);
+                } else {
+                    chip.full.paint(window, cx);
+                }
+            }
+            if let Some(diffstat) = self.diffstat.as_mut() {
+                diffstat.paint(window, cx);
+            }
+        });
+        if let Some(menu) = self.menu.as_mut() {
+            menu.element.paint(window, cx);
+        }
+    }
 }
 
 fn chip_selector(kind: ChipKind, tab_id: u64) -> String {
@@ -256,11 +624,17 @@ fn pr_glyph(state: Option<PrState>, ui: crate::theme::UiColors) -> AnyElement {
 fn chip_pill(
     kind: ChipKind,
     tab_id: u64,
+    compact: bool,
     glyph: AnyElement,
     label: String,
     ui: crate::theme::UiColors,
 ) -> Stateful<gpui::Div> {
     let selector = chip_selector(kind, tab_id);
+    let id = if compact {
+        format!("{selector}-compact")
+    } else {
+        selector.clone()
+    };
     let tint = if is_light(ui) {
         STATUS_BADGE_TINT_LIGHT
     } else {
@@ -268,7 +642,7 @@ fn chip_pill(
     };
     crate::ui_primitives::squircle_skin(
         div()
-            .id(SharedString::from(selector.clone()))
+            .id(SharedString::from(id))
             .flex_none()
             .mt(px(sidebar_glyph_top(STATUS_BADGE_HEIGHT)))
             .h(px(STATUS_BADGE_HEIGHT))
@@ -294,16 +668,14 @@ fn chip_pill(
     .child(label)
 }
 
-fn chip_slot(pill: Stateful<gpui::Div>, menu: Option<AnyElement>) -> AnyElement {
+fn chip_slot(pill: Stateful<gpui::Div>) -> AnyElement {
     div()
-        .relative()
         .flex_none()
         .h(px(SIDEBAR_ROW_LINE_HEIGHT))
         .flex()
         .flex_row()
         .items_start()
         .child(pill)
-        .children(menu)
         .into_any_element()
 }
 
@@ -409,34 +781,91 @@ impl PaneFlowApp {
         }
     }
 
-    pub(super) fn fork_render_tab_chips(
+    pub(super) fn fork_tab_chip_line(
         &self,
         ws: &Workspace,
         tab: &Tab,
-        content_width: f32,
         ui: crate::theme::UiColors,
         cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    ) -> TabChipLine {
         let chips = self.fork_chip_items(ws, tab, cx);
-        let compact = chips_compact(content_width);
-        [ChipKind::Jira, ChipKind::Pr]
+        let shown = self.fork_shown_chip_menu(&chips, tab.id, cx);
+        let kinds: Vec<ChipKind> = [ChipKind::Jira, ChipKind::Pr]
             .into_iter()
             .filter(|kind| chips.count(*kind) > 0)
-            .map(|kind| self.fork_render_chip(&chips, kind, tab.id, compact, ui, cx))
-            .collect()
+            .collect();
+        let pairs = kinds
+            .iter()
+            .map(|kind| {
+                let open = shown.as_ref().is_some_and(|(shown, _)| shown == kind);
+                ChipPair {
+                    full: self.fork_render_chip(&chips, *kind, tab.id, false, open, ui, cx),
+                    compact: self.fork_render_chip(&chips, *kind, tab.id, true, open, ui, cx),
+                }
+            })
+            .collect();
+        let menu = shown.and_then(|(kind, anchor)| {
+            let chip = kinds.iter().position(|candidate| *candidate == kind)?;
+            Some(ChipLineMenu {
+                chip,
+                anchor,
+                element: self.fork_render_chip_menu(&chips, kind, tab.id, ui, cx),
+            })
+        });
+        TabChipLine {
+            tab_id: tab.id,
+            title: TitleProbe::default(),
+            chips: pairs,
+            menu,
+        }
     }
 
+    fn fork_shown_chip_menu(
+        &self,
+        chips: &TabChips,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) -> Option<(ChipKind, MenuAnchor)> {
+        let menu = self
+            .fork_links
+            .chip_menu
+            .as_ref()
+            .filter(|menu| menu.tab_id == tab_id)?;
+        if chips.count(menu.kind) > 1 && menu.anchor.live() {
+            return Some((menu.kind, menu.anchor.clone()));
+        }
+        let stale = menu.anchor.clone();
+        let app = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = app.update(cx, |this, cx| {
+                if this
+                    .fork_links
+                    .chip_menu
+                    .as_ref()
+                    .is_some_and(|menu| menu.anchor.is(&stale))
+                {
+                    this.fork_links.chip_menu = None;
+                    cx.notify();
+                }
+            });
+        });
+        None
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one chip of one tab, in one of its two widths"
+    )]
     fn fork_render_chip(
         &self,
         chips: &TabChips,
         kind: ChipKind,
         tab_id: u64,
         compact: bool,
+        open: bool,
         ui: crate::theme::UiColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let menu = ChipMenu { tab_id, kind };
-        let open = self.fork_links.chip_menu == Some(menu);
         let glyph = match kind {
             ChipKind::Jira => jira_glyph(ui),
             ChipKind::Pr => pr_glyph(pr_chip_state(&chips.prs), ui),
@@ -445,7 +874,7 @@ impl PaneFlowApp {
         let tooltip = SharedString::from(chip_tooltip(chips, kind));
         let single = chips.single_link(kind);
         let toggles = single.is_none();
-        let pill = chip_pill(kind, tab_id, glyph, label, ui)
+        let pill = chip_pill(kind, tab_id, compact, glyph, label, ui)
             .role(Role::Button)
             .aria_label(tooltip.clone())
             .when(toggles, |pill| pill.aria_expanded(open))
@@ -455,7 +884,13 @@ impl PaneFlowApp {
                 cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     if toggles {
-                        this.fork_links.chip_menu = (!open).then_some(menu);
+                        let lost = this
+                            .fork_links
+                            .chip_menu
+                            .as_ref()
+                            .is_some_and(|menu| menu.lost(tab_id, kind));
+                        this.fork_links.chip_menu =
+                            (!open || lost).then(|| ChipMenu::new(tab_id, kind));
                         cx.notify();
                     }
                 }),
@@ -466,8 +901,7 @@ impl PaneFlowApp {
                     this.fork_open_link(&value, cx);
                 }))
             });
-        let dropdown = open.then(|| self.fork_render_chip_menu(chips, kind, tab_id, ui, cx));
-        chip_slot(pill, dropdown)
+        chip_slot(pill)
     }
 
     fn fork_render_chip_menu(
@@ -480,7 +914,7 @@ impl PaneFlowApp {
     ) -> AnyElement {
         let app = cx.weak_entity();
         let conversations: Rc<[String]> = Rc::from(chips.conversations.clone());
-        let closes = chips.count(kind) <= 1;
+        let closes = chips.count(kind) <= 2;
         let entries: Vec<(LinkValue, MenuItem<LinkValue>)> = match kind {
             ChipKind::Jira => chips
                 .jira
@@ -521,21 +955,28 @@ impl PaneFlowApp {
             },
             |this| this.fork_links.chip_menu = None,
         );
-        deferred(crate::ui_primitives::menu_reveal(
-            SharedString::from(format!("fork-chip-menu-reveal-{tab_id}")),
-            div()
-                .absolute()
-                .top(px(MENU_TOP))
-                .right(px(0.))
-                .occlude()
-                .child(ActionMenu::new().items(items).element(
-                    SharedString::from(format!("fork-chip-menu-{tab_id}")),
-                    handlers,
-                    ui,
-                )),
-        ))
-        .with_priority(MENU_PRIORITY)
-        .into_any_element()
+        div()
+            .relative()
+            .flex_none()
+            .w(px(0.))
+            .h(px(SIDEBAR_ROW_LINE_HEIGHT))
+            .child(
+                deferred(crate::ui_primitives::menu_reveal(
+                    SharedString::from(format!("fork-chip-menu-reveal-{tab_id}")),
+                    div()
+                        .absolute()
+                        .top(px(MENU_TOP))
+                        .right(px(0.))
+                        .occlude()
+                        .child(ActionMenu::new().items(items).element(
+                            SharedString::from(format!("fork-chip-menu-{tab_id}")),
+                            handlers,
+                            ui,
+                        )),
+                ))
+                .with_priority(MENU_PRIORITY),
+            )
+            .into_any_element()
     }
 
     fn fork_open_link(&mut self, value: &LinkValue, cx: &mut Context<Self>) {
@@ -557,8 +998,12 @@ impl PaneFlowApp {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lane::{Lane, render_lane_slot};
+    use super::super::meta::{SidebarAgentState, SidebarAgentSummary};
     use super::super::{
-        SIDEBAR_BRANCH_GAP, SIDEBAR_TITLE_ROW_GAP, sidebar_title_row, sidebar_title_with_trailing,
+        SIDEBAR_BRANCH_GAP, SIDEBAR_FOLDER_SLOT_WIDTH, render_diffstat_counts,
+        sidebar_hover_revealed_glyph_button, sidebar_row_trailing, sidebar_title_row,
+        sidebar_title_with_trailing, sidebar_workspace_row_content_width,
     };
     use super::*;
 
@@ -606,9 +1051,69 @@ mod tests {
         assert_eq!(chip_label(ChipKind::Jira, 2, "CXMDEV-1702", true), "2");
         assert_eq!(chip_label(ChipKind::Pr, 1, "482", true), "1");
         assert_eq!(chip_label(ChipKind::Pr, 3, "491", true), "3");
-        assert!(chips_compact(CHIP_COMPACT_BELOW_ROW_WIDTH - 1.));
-        assert!(!chips_compact(CHIP_COMPACT_BELOW_ROW_WIDTH));
-        assert!(!chips_compact(402.));
+    }
+
+    #[test]
+    fn chips_go_compact_once_full_labels_leave_less_than_a_minimum_title() {
+        let fixed = SIDEBAR_FOLDER_SLOT_WIDTH + SIDEBAR_TITLE_ROW_GAP;
+        let long_title = 300.;
+        let cluster = 210.;
+        let fits = fixed + CHIP_MIN_TITLE_WIDTH + SIDEBAR_TITLE_ROW_GAP + cluster;
+        assert!(!chips_compact(
+            fits,
+            fixed + long_title,
+            long_title,
+            cluster
+        ));
+        assert!(chips_compact(
+            fits - 1.,
+            fixed + long_title,
+            long_title,
+            cluster
+        ));
+
+        let short_title = 20.;
+        let fits_short = fixed + short_title + SIDEBAR_TITLE_ROW_GAP + cluster;
+        assert!(!chips_compact(
+            fits_short,
+            fixed + short_title,
+            short_title,
+            cluster
+        ));
+        assert!(chips_compact(
+            fits_short - 1.,
+            fixed + short_title,
+            short_title,
+            cluster
+        ));
+    }
+
+    #[test]
+    fn the_line_keeps_the_fixed_head_and_pushes_the_chips_right() {
+        let gap = SIDEBAR_TITLE_ROW_GAP;
+        assert_eq!(place_line(400., 100., 60., 120.), (100., 280.));
+        assert_eq!(place_line(200., 100., 60., 120.), (72., 80.));
+        assert_eq!(place_line(100., 100., 60., 120.), (40., 40. + gap));
+    }
+
+    #[test]
+    fn a_menu_stays_open_only_while_it_is_drawn_frame_after_frame() {
+        let anchor = MenuAnchor::default();
+        assert!(anchor.live());
+        assert!(
+            anchor.keeps(false),
+            "the first frame after a click draws it"
+        );
+        assert!(anchor.keeps(true));
+        assert!(anchor.keeps(true));
+        assert!(!anchor.keeps(false), "a frame without it loses it");
+        assert!(!anchor.live());
+        assert!(
+            !anchor.keeps(true),
+            "a lost menu never comes back by itself"
+        );
+        assert!(anchor.is(&anchor.clone()));
+        assert!(!anchor.is(&MenuAnchor::default()));
     }
 
     #[test]
@@ -705,14 +1210,62 @@ mod tests {
         );
     }
 
+    fn chip_pair(kind: ChipKind, ui: crate::theme::UiColors) -> ChipPair {
+        let glyph = || match kind {
+            ChipKind::Jira => jira_glyph(ui),
+            ChipKind::Pr => pr_glyph(Some(PrState::Open), ui),
+        };
+        let first = match kind {
+            ChipKind::Jira => "CXMDEV-1702",
+            ChipKind::Pr => "491",
+        };
+        let pill = |compact| {
+            chip_slot(chip_pill(
+                kind,
+                7,
+                compact,
+                glyph(),
+                chip_label(kind, 2, first, compact),
+                ui,
+            ))
+        };
+        ChipPair {
+            full: pill(false),
+            compact: pill(true),
+        }
+    }
+
+    fn chip_line(menu: Option<ChipLineMenu>) -> TabChipLine {
+        let ui = crate::theme::ui_colors();
+        TabChipLine {
+            tab_id: 7,
+            title: TitleProbe::default(),
+            chips: vec![chip_pair(ChipKind::Jira, ui), chip_pair(ChipKind::Pr, ui)],
+            menu,
+        }
+    }
+
+    fn long_title(line: &TabChipLine, width: f32) -> AnyElement {
+        line.title(sidebar_title_with_trailing(
+            div()
+                .flex_initial()
+                .min_w_0()
+                .debug_selector(|| "title".into())
+                .child(div().flex_none().w(px(width)).h(px(10.))),
+            None::<gpui::Div>,
+            SIDEBAR_BRANCH_GAP,
+        ))
+    }
+
+    fn bounds_of(cx: &mut gpui::VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(selector).unwrap_or_default()
+    }
+
     fn title_and_chip_widths(
         cx: &mut gpui::VisualTestContext,
         row_width: f32,
         title_width: f32,
     ) -> (f32, f32, f32) {
-        use gpui::{AvailableSpace, size};
-
-        let ui = crate::theme::ui_colors();
         cx.draw(
             point(px(0.), px(0.)),
             size(
@@ -720,51 +1273,12 @@ mod tests {
                 AvailableSpace::Definite(px(SIDEBAR_ROW_LINE_HEIGHT)),
             ),
             |_, _| {
-                let chips = vec![
-                    chip_slot(
-                        chip_pill(
-                            ChipKind::Jira,
-                            7,
-                            jira_glyph(ui),
-                            chip_label(ChipKind::Jira, 2, "CXMDEV-1702", false),
-                            ui,
-                        ),
-                        None,
-                    ),
-                    chip_slot(
-                        chip_pill(
-                            ChipKind::Pr,
-                            7,
-                            pr_glyph(Some(PrState::Open), ui),
-                            chip_label(ChipKind::Pr, 2, "491", false),
-                            ui,
-                        ),
-                        None,
-                    ),
-                ];
-                let title = div()
-                    .flex_initial()
-                    .min_w_0()
-                    .debug_selector(|| "title".into())
-                    .child(div().flex_none().w(px(title_width)).h(px(10.)));
-                sidebar_title_row(
-                    row_width,
-                    div()
-                        .child(sidebar_title_with_trailing(
-                            title,
-                            None::<gpui::Div>,
-                            SIDEBAR_BRANCH_GAP,
-                        ))
-                        .children(trailing(None, chips)),
-                    div(),
-                )
+                let line = chip_line(None);
+                let head = div().child(long_title(&line, title_width));
+                sidebar_title_row(row_width, line.line(head, None), div())
             },
         );
-        let mut width = |selector: &'static str| {
-            cx.debug_bounds(selector)
-                .map(|bounds| bounds.size.width.as_f32())
-                .unwrap_or_default()
-        };
+        let mut width = |selector| bounds_of(cx, selector).size.width.as_f32();
         (
             width("title"),
             width("fork-chip-jira-7"),
@@ -777,13 +1291,171 @@ mod tests {
         let cx = cx.add_empty_window();
         let (_, jira_natural, pr_natural) = title_and_chip_widths(cx, 2000., 20.);
         assert!(jira_natural > 0. && pr_natural > 0., "both chips are drawn");
+        let full_chips = jira_natural + CHIP_GAP + pr_natural;
 
-        let (title, jira, pr) = title_and_chip_widths(cx, 240., 400.);
+        let roomy = full_chips + SIDEBAR_TITLE_ROW_GAP + CHIP_MIN_TITLE_WIDTH + 30.;
+        let (title, jira, pr) = title_and_chip_widths(cx, roomy, 400.);
         assert_eq!((jira, pr), (jira_natural, pr_natural));
         assert_eq!(
             title,
-            240. - SIDEBAR_TITLE_ROW_GAP - (jira + 4. + pr),
+            roomy - SIDEBAR_TITLE_ROW_GAP - full_chips,
             "the title gives up the room the chips need"
+        );
+
+        let tight = full_chips + SIDEBAR_TITLE_ROW_GAP + CHIP_MIN_TITLE_WIDTH - 1.;
+        let (title, jira, pr) = title_and_chip_widths(cx, tight, 400.);
+        assert!(
+            jira < jira_natural && pr < pr_natural,
+            "below a minimum title the chips shrink to a count"
+        );
+        assert_eq!(
+            title,
+            tight - SIDEBAR_TITLE_ROW_GAP - (jira + CHIP_GAP + pr)
+        );
+    }
+
+    struct TabRowBounds {
+        title: Bounds<Pixels>,
+        jira: Bounds<Pixels>,
+        pr: Bounds<Pixels>,
+        diffstat: Bounds<Pixels>,
+        trailing: Bounds<Pixels>,
+    }
+
+    struct TabRowView {
+        content_width: f32,
+    }
+
+    impl gpui::Render for TabRowView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let ui = crate::theme::ui_colors();
+            let content_width = self.content_width;
+            let line = chip_line(None);
+            let head = div()
+                .child(div().flex_none().w(px(SIDEBAR_FOLDER_SLOT_WIDTH)))
+                .child(long_title(&line, 400.));
+            let stats = crate::workspace::GitDiffStats {
+                files_changed: 4,
+                insertions: 1204,
+                deletions: 387,
+                ..Default::default()
+            };
+            let diffstat = render_diffstat_counts(&stats, ui)
+                .debug_selector(|| "diffstat".into())
+                .into_any_element();
+            let lane = Lane::Agent(SidebarAgentSummary {
+                state: SidebarAgentState::NeedsInput,
+                count: 1,
+                tint: None,
+                fork: None,
+            });
+            let close = sidebar_hover_revealed_glyph_button(
+                SharedString::from("tab-close-7"),
+                "icons/close.svg",
+                "Close tab".into(),
+                1.,
+                SIDEBAR_TITLE_ROW_GAP,
+                ui,
+            );
+            let lane_slot = render_lane_slot(Some(lane), "tab-7", |_| SharedString::default(), ui);
+            let trailing = sidebar_row_trailing(close, Some(lane_slot), 1.)
+                .debug_selector(|| "trailing".into());
+            div().child(sidebar_title_row(
+                content_width,
+                line.line(head, Some(diffstat)),
+                trailing,
+            ))
+        }
+    }
+
+    fn tab_row_bounds(cx: &mut gpui::TestAppContext, content_width: f32) -> TabRowBounds {
+        let (_, cx) = cx.add_window_view(move |_, _| TabRowView { content_width });
+        cx.run_until_parked();
+        TabRowBounds {
+            title: bounds_of(cx, "title"),
+            jira: bounds_of(cx, "fork-chip-jira-7"),
+            pr: bounds_of(cx, "fork-chip-pr-7"),
+            diffstat: bounds_of(cx, "diffstat"),
+            trailing: bounds_of(cx, "trailing"),
+        }
+    }
+
+    #[gpui::test]
+    fn chips_never_reach_under_the_status_badge_or_the_close_button(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let wide = tab_row_bounds(cx, 600.);
+        assert!(
+            wide.trailing.size.width > px(0.),
+            "the trailing slot is drawn"
+        );
+        assert!(wide.diffstat.size.width > px(0.), "the diffstat is drawn");
+        assert!(wide.diffstat.right() <= wide.trailing.left());
+        let full_jira = wide.jira.size.width;
+        let full_pr = wide.pr.size.width;
+
+        let minimum = sidebar_workspace_row_content_width(240.);
+        for content_width in [minimum, 240., 320.] {
+            let row = tab_row_bounds(cx, content_width);
+            assert!(
+                row.jira.size.width > px(0.) && row.pr.size.width > px(0.),
+                "both chips are drawn at {content_width}"
+            );
+            assert!(
+                row.jira.size.width < full_jira && row.pr.size.width < full_pr,
+                "the chips are compact at {content_width}"
+            );
+            assert!(
+                row.jira.right() <= row.trailing.left() && row.pr.right() <= row.trailing.left(),
+                "the Jira chip ends at {} and the PR chip at {}, past the trailing slot at {}, at {content_width}",
+                row.jira.right().as_f32(),
+                row.pr.right().as_f32(),
+                row.trailing.left().as_f32(),
+            );
+            assert!(row.title.left() < row.jira.left());
+        }
+    }
+
+    fn drawn_menu(cx: &mut gpui::VisualTestContext, anchor: Option<&MenuAnchor>) -> bool {
+        cx.draw(
+            point(px(0.), px(0.)),
+            size(
+                AvailableSpace::Definite(px(600.)),
+                AvailableSpace::Definite(px(SIDEBAR_ROW_LINE_HEIGHT)),
+            ),
+            |_, _| {
+                let menu = anchor.map(|anchor| ChipLineMenu {
+                    chip: 0,
+                    anchor: anchor.clone(),
+                    element: div()
+                        .w(px(40.))
+                        .h(px(10.))
+                        .debug_selector(|| "menu".into())
+                        .into_any_element(),
+                });
+                let line = chip_line(menu);
+                let head = div().child(long_title(&line, 80.));
+                sidebar_title_row(600., line.line(head, None), div())
+            },
+        );
+        cx.run_until_parked();
+        cx.debug_bounds("menu").is_some()
+    }
+
+    #[gpui::test]
+    fn a_menu_its_chip_stopped_drawing_does_not_reopen_by_itself(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let anchor = MenuAnchor::default();
+        assert!(drawn_menu(cx, Some(&anchor)), "a fresh menu is drawn");
+        assert!(drawn_menu(cx, Some(&anchor)), "and stays while it is drawn");
+        assert!(!drawn_menu(cx, None));
+        assert!(
+            !drawn_menu(cx, Some(&anchor)),
+            "it does not come back once a frame went without it"
+        );
+        assert!(!anchor.live());
+        assert!(
+            drawn_menu(cx, Some(&MenuAnchor::default())),
+            "a new click opens it again"
         );
     }
 }
