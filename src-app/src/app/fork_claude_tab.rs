@@ -28,6 +28,20 @@ pub(crate) fn first_message_argument(quoting: ShellQuoting) -> Option<&'static s
     }
 }
 
+pub(crate) fn first_message_quoting(shell: &str) -> Option<ShellQuoting> {
+    let mut parts = shell.rsplit(['/', '\\']);
+    let basename = parts.next().unwrap_or(shell).to_ascii_lowercase();
+    let parent = parts.next().unwrap_or_default();
+    match basename.trim_end_matches(".exe") {
+        "bash" if parent.eq_ignore_ascii_case("system32") => None,
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "ash" | "mksh" => {
+            Some(ShellQuoting::Posix)
+        }
+        "pwsh" | "powershell" => Some(ShellQuoting::PowerShell),
+        _ => None,
+    }
+}
+
 pub(crate) fn with_first_message(
     command: String,
     mut env: HashMap<String, String>,
@@ -52,6 +66,8 @@ pub(crate) fn windows_argument_safe(message: &str) -> String {
         .map(|c| match c {
             '"' => '\'',
             '\r' | '\n' => ' ',
+            '%' => '\u{FF05}',
+            '!' => '\u{FF01}',
             c => c,
         })
         .collect();
@@ -127,8 +143,10 @@ impl PaneFlowApp {
             .as_deref()
             .map(str::trim)
             .filter(|shell| !shell.is_empty());
-        let quoting = ShellQuoting::for_shell(&resolve_default_shell(configured));
-        let (command, env) = with_first_message(command, env, &start.message, quoting);
+        let (command, env) = match first_message_quoting(&resolve_default_shell(configured)) {
+            Some(quoting) => with_first_message(command, env, &start.message, quoting),
+            None => (command, env),
+        };
         let launch = SurfaceLaunch {
             command: Some(command),
             env: (!env.is_empty()).then_some(env),
@@ -332,6 +350,70 @@ mod tests {
         }
         assert_eq!(stored("Fix -x now", ShellQuoting::Posix), "Fix -x now");
         assert_eq!(stored("\n-x", ShellQuoting::PowerShell), " -x");
+    }
+
+    #[test]
+    fn cmd_never_expands_a_variable_in_the_powershell_message() {
+        let message = "x %CMDCMDLINE:~-1% & calc & rem !x!";
+        let safe = windows_argument_safe(message);
+        assert_eq!(
+            safe,
+            "x \u{FF05}CMDCMDLINE:~-1\u{FF05} & calc & rem \u{FF01}x\u{FF01}"
+        );
+        assert!(!safe.contains(['%', '!']));
+        let (command, env) = with_first_message(
+            "Clear-Host; claude".into(),
+            HashMap::new(),
+            message,
+            ShellQuoting::PowerShell,
+        );
+        assert_eq!(
+            command,
+            "Clear-Host; claude $env:PANEFLOW_FORK_FIRST_MESSAGE"
+        );
+        let stored = env.get(FIRST_MESSAGE_ENV).expect("the message");
+        assert!(!stored.contains(['%', '!', '"']));
+    }
+
+    #[test]
+    fn only_known_shells_get_a_first_message() {
+        for shell in [
+            "nu",
+            "/opt/homebrew/bin/nu",
+            "elvish",
+            "xonsh",
+            "/usr/local/bin/some-shell",
+            "cmd.exe",
+            "C:\\Windows\\System32\\wsl.exe",
+            "C:\\Windows\\System32\\bash.exe",
+            "c:\\windows\\SYSTEM32\\BASH.EXE",
+        ] {
+            assert_eq!(first_message_quoting(shell), None, "{shell}");
+        }
+        for shell in [
+            "/bin/zsh",
+            "/opt/homebrew/bin/fish",
+            "bash",
+            "/bin/sh",
+            "C:\\Program Files\\Git\\bin\\bash.exe",
+        ] {
+            assert_eq!(
+                first_message_quoting(shell),
+                Some(ShellQuoting::Posix),
+                "{shell}"
+            );
+        }
+        for shell in [
+            "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
+            "powershell.exe",
+            "/usr/local/bin/pwsh",
+        ] {
+            assert_eq!(
+                first_message_quoting(shell),
+                Some(ShellQuoting::PowerShell),
+                "{shell}"
+            );
+        }
     }
 
     #[test]
