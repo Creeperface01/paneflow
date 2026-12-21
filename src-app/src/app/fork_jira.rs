@@ -323,12 +323,14 @@ impl ForkJira {
             });
     }
 
+    fn still_on(&self, site: &str, email: &str) -> bool {
+        self.conn
+            .as_ref()
+            .is_some_and(|conn| conn.site == site && conn.email == email)
+    }
+
     fn still_asks(&self, asked: &SearchAsked) -> bool {
-        self.settings.jql == asked.jql
-            && self
-                .conn
-                .as_ref()
-                .is_some_and(|conn| conn.site == asked.site && conn.email == asked.email)
+        self.settings.jql == asked.jql && self.still_on(&asked.site, &asked.email)
     }
 
     fn set_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -758,11 +760,15 @@ impl PaneFlowApp {
         }
         self.fork_jira.inflight.insert(key.as_str().to_string());
         let key = key.clone();
+        let (site, email) = (conn.site.clone(), conn.email.clone());
         cx.spawn(async move |this, cx| {
             let asked = key.clone();
             let result = smol::unblock(move || jira_issue(&conn.site, &conn, &asked)).await;
             let _ = this.update(cx, |app, cx| {
                 app.fork_jira.inflight.remove(key.as_str());
+                if !app.fork_jira.still_on(&site, &email) {
+                    return;
+                }
                 let now = unix_now();
                 match result {
                     Ok(issue) => {
@@ -818,6 +824,15 @@ impl PaneFlowApp {
         if settings != self.fork_jira.settings {
             self.fork_jira.settings = settings;
             self.fork_jira_persist_settings(cx);
+        }
+        if account_changed {
+            let jira = &mut self.fork_jira;
+            forget_account_issues(
+                &mut jira.cache,
+                &mut jira.detail_failed_at,
+                &mut jira.rail_error,
+            );
+            self.fork_jira_persist_cache(cx);
         }
         self.fork_jira.show_settings(cx);
         Some(account_changed)
@@ -966,6 +981,16 @@ impl ForkUi {
     fn decode(text: &str) -> ForkUi {
         serde_json::from_str(text).unwrap_or_default()
     }
+}
+
+fn forget_account_issues(
+    cache: &mut JiraCache,
+    failed_at: &mut HashMap<String, u64>,
+    rail_error: &mut Option<String>,
+) {
+    *cache = JiraCache::default();
+    failed_at.clear();
+    *rail_error = None;
 }
 
 fn ui_path_in(home: &Path) -> PathBuf {
@@ -1442,5 +1467,21 @@ mod tests {
             ui_path_in(Path::new("home")),
             Path::new("home").join("fork").join("ui.json")
         );
+    }
+
+    #[test]
+    fn an_account_change_forgets_the_previous_accounts_issues() {
+        let mut cache = cache_with("CXM-1", 1_000, true);
+        cache.issues = vec![issue("CXM-1"), issue("CXM-2")];
+        cache.fetched_at = Some(1_000);
+        let mut failed_at = HashMap::from([("CXM-3".to_string(), 1_000)]);
+        let mut rail_error = Some("Jira refused the token".to_string());
+        forget_account_issues(&mut cache, &mut failed_at, &mut rail_error);
+        assert!(cache.issues.is_empty());
+        assert_eq!(cache.fetched_at, None);
+        assert!(cache.details.is_empty());
+        assert!(failed_at.is_empty());
+        assert_eq!(rail_error, None);
+        assert_eq!(JiraCache::decode(&cache.encode()), JiraCache::default());
     }
 }
