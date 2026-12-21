@@ -374,6 +374,7 @@ impl PaneFlowApp {
                         this.update(cx, |app: &mut Self, cx: &mut Context<Self>| {
                             app.apply_git_probe(&results, cx);
                             app.refresh_pull_requests(cx);
+                            app.fork_refresh_links(cx);
                             app.enforce_worktree_limit(cx);
                         })
                     });

@@ -99,6 +99,7 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/app/sidebar/mod.rs` | module list, `pub(crate) mod fork_chips` | Declares the tab chips module; `pub(crate)` so `ForkLinks` can hold its `ChipMenu` |
 | `src-app/src/app/sidebar/tab_row.rs` | `render_tab_row` | Builds the tab's chip line (`fork_tab_chip_line`), wraps the title in its probe (`TabChipLine::title`) and hands the title row and the diffstat to `TabChipLine::line`, which places the chips, then the diffstat, right-aligned in the width the row leaves: a long title truncates before the chips do, the chips shrink to a count below a minimum title, and nothing reaches under the status badge or the close button. A tab without links keeps upstream's layout |
 | `src-app/src/app/workspace_ops/mod.rs` | `dismiss_transient_surfaces` | Closes the tab chip dropdown (`fork_links.chip_menu`) with every other transient menu |
+| `src-app/src/app/workspace_ops/git_watch.rs` | the 30 s git poll, after `refresh_pull_requests` | Calls `fork_refresh_links`, which refetches the Jira details of every key a tab shows |
 
 ### Claude permissions
 

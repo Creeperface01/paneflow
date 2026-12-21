@@ -763,10 +763,13 @@ impl PaneFlowApp {
             jira: links
                 .jira
                 .into_iter()
-                .map(|key| JiraChipItem {
-                    key,
-                    summary: None,
-                    status: None,
+                .map(|key| {
+                    let detail = self.fork_jira_detail(&key);
+                    JiraChipItem {
+                        summary: detail.map(|issue| SharedString::from(issue.summary.clone())),
+                        status: detail.map(|issue| SharedString::from(issue.status.clone())),
+                        key,
+                    }
                 })
                 .collect(),
             prs: links

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,8 +7,8 @@ use std::time::Duration;
 use gpui::{App, AppContext as _, Context, Entity};
 use paneflow_fork::JiraKey;
 use paneflow_fork::jira::{
-    self, DEFAULT_FIRST_MESSAGE, DEFAULT_JQL, JiraCache, JiraIssue, JiraSettings, TOKEN_ENV,
-    jira_cache_path_in, jira_settings_path_in, normalize_email, normalize_site,
+    self, CachedDetail, DEFAULT_FIRST_MESSAGE, DEFAULT_JQL, JiraCache, JiraIssue, JiraSettings,
+    TOKEN_ENV, jira_cache_path_in, jira_settings_path_in, normalize_email, normalize_site,
 };
 
 use crate::PaneFlowApp;
@@ -85,7 +86,6 @@ pub(crate) fn jira_search(
     Ok(jira::parse_search(&body))
 }
 
-#[allow(dead_code, reason = "the tab chips read linked issues from Task 7")]
 pub(crate) fn jira_issue(
     base: &str,
     conn: &JiraConn,
@@ -161,14 +161,13 @@ pub(crate) struct ForkJira {
         reason = "the Jira rail saves its issue list here from Task 9"
     )]
     pub(crate) cache_path: Option<PathBuf>,
+    cache_order: Arc<WriteOrder>,
+    inflight: HashSet<String>,
+    pub(crate) paused_until: Option<u64>,
     pub(crate) conn: Option<JiraConn>,
     pub(crate) token_source: TokenSource,
     env_token: Option<Secret>,
     token_epoch: u64,
-    #[allow(
-        dead_code,
-        reason = "the tab chips and the Jira rail read it from Task 7"
-    )]
     pub(crate) cache: JiraCache,
     #[allow(dead_code, reason = "the Jira rail shows it from Task 9")]
     pub(crate) last_error: Option<String>,
@@ -212,6 +211,9 @@ impl ForkJira {
             settings_path,
             settings_order: Arc::default(),
             cache_path,
+            cache_order: Arc::default(),
+            inflight: HashSet::new(),
+            paused_until: None,
             conn: None,
             token_source: TokenSource::None,
             env_token: env_token(),
@@ -382,6 +384,7 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn fork_jira_save_settings(&mut self, cx: &mut Context<Self>) {
+        self.fork_jira.paused_until = None;
         self.fork_jira.clear_notice();
         if self.fork_jira_commit_inputs(cx) == Some(true) {
             self.fork_jira.begin_token_read(cx);
@@ -399,6 +402,7 @@ impl PaneFlowApp {
             return;
         }
         let token = Secret(token.to_string());
+        self.fork_jira.paused_until = None;
         self.fork_jira.clear_notice();
         let Some(account_changed) = self.fork_jira_commit_inputs(cx) else {
             cx.notify();
@@ -509,6 +513,134 @@ impl PaneFlowApp {
         .detach();
     }
 
+    pub(crate) fn fork_jira_detail(&self, key: &JiraKey) -> Option<&JiraIssue> {
+        self.fork_jira
+            .cache
+            .details
+            .get(key.as_str())
+            .and_then(|detail| detail.issue.as_ref())
+    }
+
+    #[allow(
+        dead_code,
+        reason = "Task 8 asks whether a key is real before it links it"
+    )]
+    pub(crate) fn fork_jira_confirmed(
+        &mut self,
+        key: &JiraKey,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        let lookup = detail_lookup(
+            self.fork_jira.conn.is_some(),
+            &self.fork_jira.cache,
+            key.as_str(),
+            unix_now(),
+            &self.fork_jira.inflight,
+            self.fork_jira.paused_until,
+        );
+        match lookup {
+            DetailLookup::Known(answer) => Some(answer),
+            DetailLookup::Fetch => {
+                self.fork_jira_fetch(key, cx);
+                None
+            }
+            DetailLookup::Pending => None,
+        }
+    }
+
+    pub(crate) fn fork_refresh_links(&mut self, cx: &mut Context<Self>) {
+        if self.fork_jira.conn.is_none() {
+            return;
+        }
+        let mut keys: Vec<JiraKey> = Vec::new();
+        for ws in &self.workspaces {
+            for tab in ws.tabs() {
+                for key in self.fork_tab_links(ws, tab, cx).jira {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+        }
+        for key in keys {
+            self.fork_jira_fetch(&key, cx);
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "the forced refresh of the Jira rail calls it from Task 9"
+    )]
+    pub(crate) fn fork_jira_clear_pause(&mut self) {
+        self.fork_jira.paused_until = None;
+    }
+
+    pub(crate) fn fork_jira_detail_arrived(&mut self, _key: &JiraKey, cx: &mut Context<Self>) {
+        self.fork_jira_persist_cache(cx);
+        cx.notify();
+    }
+
+    fn fork_jira_fetch(&mut self, key: &JiraKey, cx: &mut Context<Self>) {
+        let Some(conn) = self.fork_jira.conn.clone() else {
+            return;
+        };
+        let now = unix_now();
+        if !detail_needs_fetch(
+            &self.fork_jira.cache,
+            key.as_str(),
+            now,
+            &self.fork_jira.inflight,
+            self.fork_jira.paused_until,
+        ) {
+            return;
+        }
+        self.fork_jira.inflight.insert(key.as_str().to_string());
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            let asked = key.clone();
+            let result = smol::unblock(move || jira_issue(&conn.site, &conn, &asked)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.fork_jira.inflight.remove(key.as_str());
+                let now = unix_now();
+                match result {
+                    Ok(issue) => {
+                        app.fork_jira.last_error = None;
+                        app.fork_jira
+                            .cache
+                            .details
+                            .insert(key.as_str().to_string(), CachedDetail { at: now, issue });
+                        app.fork_jira_detail_arrived(&key, cx);
+                    }
+                    Err(error) => {
+                        if let Some(until) = pause_until_after(&error, now) {
+                            app.fork_jira.paused_until = Some(until);
+                        }
+                        app.fork_jira.last_error = Some(error.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn fork_jira_persist_cache(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.fork_jira.cache_path.clone() else {
+            return;
+        };
+        let snapshot = FileSnapshot::issue(
+            path,
+            self.fork_jira.cache.encode(),
+            &self.fork_jira.cache_order,
+        );
+        cx.background_spawn(smol::unblock(move || {
+            if let Err(error) = snapshot.write() {
+                log::warn!("paneflow-fork: cannot write the Jira cache: {error}");
+            }
+        }))
+        .detach();
+    }
+
     fn fork_jira_commit_inputs(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         let settings = match self.fork_jira.typed_settings(cx) {
             Ok(settings) => settings,
@@ -538,6 +670,73 @@ impl PaneFlowApp {
         }))
         .detach();
     }
+}
+
+const DETAIL_FRESH_SECS: u64 = 300;
+const PAUSE_SECS: u64 = 300;
+
+#[allow(
+    dead_code,
+    reason = "fork_jira_confirmed, used from Task 8, is its caller"
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DetailLookup {
+    Known(bool),
+    Fetch,
+    Pending,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn confirmed(cache: &JiraCache, key: &str, now: u64) -> Option<bool> {
+    let detail = cache.details.get(key)?;
+    (now.saturating_sub(detail.at) < DETAIL_FRESH_SECS).then_some(detail.issue.is_some())
+}
+
+fn detail_needs_fetch(
+    cache: &JiraCache,
+    key: &str,
+    now: u64,
+    inflight: &HashSet<String>,
+    paused_until: Option<u64>,
+) -> bool {
+    if paused_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    !inflight.contains(key) && confirmed(cache, key, now).is_none()
+}
+
+#[allow(
+    dead_code,
+    reason = "fork_jira_confirmed, used from Task 8, is its caller"
+)]
+fn detail_lookup(
+    connected: bool,
+    cache: &JiraCache,
+    key: &str,
+    now: u64,
+    inflight: &HashSet<String>,
+    paused_until: Option<u64>,
+) -> DetailLookup {
+    if !connected {
+        return DetailLookup::Known(false);
+    }
+    if let Some(answer) = confirmed(cache, key, now) {
+        return DetailLookup::Known(answer);
+    }
+    if detail_needs_fetch(cache, key, now, inflight, paused_until) {
+        DetailLookup::Fetch
+    } else {
+        DetailLookup::Pending
+    }
+}
+
+fn pause_until_after(error: &JiraError, now: u64) -> Option<u64> {
+    matches!(error, JiraError::Unauthorized | JiraError::Network(_)).then_some(now + PAUSE_SECS)
 }
 
 #[cfg(test)]
@@ -741,5 +940,114 @@ mod tests {
         let (base, rx) = serve_once("200 OK", "not json".to_string());
         assert_eq!(jira_issue(&base, &conn(&base), &key), Err(JiraError::Parse));
         seen(&rx);
+    }
+
+    fn issue(raw: &str) -> JiraIssue {
+        JiraIssue {
+            key: JiraKey::parse(raw).expect("key"),
+            summary: "Fix it".to_string(),
+            status: "In Progress".to_string(),
+            category: paneflow_fork::jira::StatusCategory::InProgress,
+            priority: None,
+        }
+    }
+
+    fn cache_with(key: &str, at: u64, found: bool) -> JiraCache {
+        let mut cache = JiraCache::default();
+        cache.details.insert(
+            key.to_string(),
+            CachedDetail {
+                at,
+                issue: found.then(|| issue(key)),
+            },
+        );
+        cache
+    }
+
+    #[test]
+    fn a_fresh_detail_answers_without_a_fetch() {
+        let none = HashSet::new();
+        let found = cache_with("CXM-1", 1_000, true);
+        let missing = cache_with("CXM-1", 1_000, false);
+        assert_eq!(confirmed(&found, "CXM-1", 1_299), Some(true));
+        assert_eq!(confirmed(&missing, "CXM-1", 1_299), Some(false));
+        assert!(!detail_needs_fetch(&found, "CXM-1", 1_299, &none, None));
+        assert_eq!(
+            detail_lookup(true, &found, "CXM-1", 1_299, &none, None),
+            DetailLookup::Known(true)
+        );
+    }
+
+    #[test]
+    fn a_stale_or_missing_detail_schedules_one_fetch() {
+        let mut inflight = HashSet::new();
+        let stale = cache_with("CXM-1", 1_000, true);
+        assert_eq!(confirmed(&stale, "CXM-1", 1_300), None);
+        assert!(detail_needs_fetch(&stale, "CXM-1", 1_300, &inflight, None));
+        assert!(detail_needs_fetch(
+            &JiraCache::default(),
+            "CXM-2",
+            1_300,
+            &inflight,
+            None
+        ));
+        assert_eq!(
+            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None),
+            DetailLookup::Fetch
+        );
+        inflight.insert("CXM-1".to_string());
+        assert!(!detail_needs_fetch(&stale, "CXM-1", 1_300, &inflight, None));
+        assert_eq!(
+            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None),
+            DetailLookup::Pending
+        );
+    }
+
+    #[test]
+    fn without_a_connection_nothing_is_fetched_and_keys_are_unconfirmed() {
+        let none = HashSet::new();
+        assert_eq!(
+            detail_lookup(false, &JiraCache::default(), "CXM-1", 1_300, &none, None),
+            DetailLookup::Known(false)
+        );
+        let found = cache_with("CXM-1", 1_000, true);
+        assert_eq!(
+            detail_lookup(false, &found, "CXM-1", 1_100, &none, None),
+            DetailLookup::Known(false)
+        );
+    }
+
+    #[test]
+    fn a_refused_token_pauses_every_jira_request_for_five_minutes() {
+        let none = HashSet::new();
+        let empty = JiraCache::default();
+        assert_eq!(
+            pause_until_after(&JiraError::Unauthorized, 1_000),
+            Some(1_300)
+        );
+        assert_eq!(
+            pause_until_after(&JiraError::Network("timed out".to_string()), 1_000),
+            Some(1_300)
+        );
+        assert_eq!(pause_until_after(&JiraError::Status(404), 1_000), None);
+        assert_eq!(pause_until_after(&JiraError::Parse, 1_000), None);
+        assert!(!detail_needs_fetch(
+            &empty,
+            "CXM-1",
+            1_299,
+            &none,
+            Some(1_300)
+        ));
+        assert_eq!(
+            detail_lookup(true, &empty, "CXM-1", 1_299, &none, Some(1_300)),
+            DetailLookup::Pending
+        );
+        assert!(detail_needs_fetch(
+            &empty,
+            "CXM-1",
+            1_300,
+            &none,
+            Some(1_300)
+        ));
     }
 }
