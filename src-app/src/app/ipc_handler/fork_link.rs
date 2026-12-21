@@ -1,9 +1,13 @@
 use gpui::{App, Context};
 use paneflow_config::schema::SessionId;
+use paneflow_fork::transcript::{TRANSCRIPT_TAIL_BYTES, latest_cwd, read_tail};
 use paneflow_fork::{JiraKey, LinkSource, LinkValue, PrUrl};
 
+use super::METHOD_STOP;
+use super::agent_frames::is_interrupt_lifecycle_event;
 use super::jsonrpc::JsonRpcError;
-use super::surface_methods::tab_for_surface;
+use super::surface_methods::{find_terminal_by_surface_id, tab_for_surface};
+use super::transcript::read_transcript_path;
 use crate::PaneFlowApp;
 use crate::app::fork_links::claude_conversation;
 use crate::workspace::Workspace;
@@ -128,6 +132,46 @@ impl PaneFlowApp {
             "added": added,
             "tab": tab_title(&self.workspaces, surface, cx),
         })
+    }
+}
+
+impl PaneFlowApp {
+    pub(super) fn fork_agent_frame(
+        &mut self,
+        method: &str,
+        params: &serde_json::Value,
+        surface_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if method != METHOD_STOP || is_interrupt_lifecycle_event(params) {
+            return;
+        }
+        let Some(path) = read_transcript_path(params) else {
+            return;
+        };
+        let Some(terminal) = find_terminal_by_surface_id(&self.workspaces, surface_id, cx) else {
+            return;
+        };
+        let Some(conversation) = claude_conversation(&terminal, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let folder = smol::unblock(move || {
+                read_tail(&path, TRANSCRIPT_TAIL_BYTES)
+                    .ok()
+                    .and_then(|tail| latest_cwd(&tail))
+            })
+            .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(folder) = folder
+                    && app.fork_links.set_folder(&conversation, &folder)
+                {
+                    app.fork_persist_links(cx);
+                }
+                app.fork_follow_folder(&conversation, surface_id, cx);
+            });
+        })
+        .detach();
     }
 }
 

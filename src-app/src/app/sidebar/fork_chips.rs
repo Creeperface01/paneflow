@@ -775,10 +775,13 @@ impl PaneFlowApp {
             prs: links
                 .prs
                 .into_iter()
-                .map(|url| PrChipItem {
-                    url,
-                    title: None,
-                    state: None,
+                .map(|url| {
+                    let info = self.fork_pr_info(&url);
+                    PrChipItem {
+                        title: info.map(|info| SharedString::from(info.title.clone())),
+                        state: info.map(|info| info.state),
+                        url,
+                    }
                 })
                 .collect(),
         }

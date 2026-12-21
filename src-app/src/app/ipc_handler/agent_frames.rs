@@ -1,6 +1,6 @@
 use super::*;
 
-fn is_interrupt_lifecycle_event(params: &serde_json::Value) -> bool {
+pub(super) fn is_interrupt_lifecycle_event(params: &serde_json::Value) -> bool {
     LifecycleEventSource::from_wire_params(params) == Some(LifecycleEventSource::Interrupt)
 }
 
@@ -198,6 +198,7 @@ impl PaneFlowApp {
         cx: &mut Context<Self>,
     ) {
         self.apply_conversation_signal(method, params, surface_id, cx);
+        self.fork_agent_frame(method, params, surface_id, cx);
         let session_key = self
             .workspaces
             .iter()

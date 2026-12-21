@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Context, Entity};
 use paneflow_fork::{JiraKey, LinkSource, LinkStore, LinkValue, PrUrl, links_path_in};
 
 use crate::PaneFlowApp;
 use crate::agent_launcher::TerminalAgent;
+use crate::app::fork_branch_links::ForkPrInfo;
 use crate::app::fork_resume::{FileSnapshot, ForkResume, WriteOrder, read_fork_file};
 use crate::app::sidebar::fork_chips::ChipMenu;
 use crate::terminal::TerminalView;
@@ -19,6 +21,11 @@ pub(crate) struct ForkLinks {
     order: Arc<WriteOrder>,
     last_conversation: HashMap<u64, String>,
     pending_launch: HashMap<u64, LinkValue>,
+    awaiting_key: HashMap<String, Vec<(String, u64)>>,
+    following: HashMap<String, bool>,
+    followed_at: HashMap<String, Instant>,
+    followed_branch: HashMap<String, String>,
+    pub(crate) pr_info: ForkPrInfo,
     pub(crate) chip_menu: Option<ChipMenu>,
 }
 
@@ -68,6 +75,81 @@ impl ForkLinks {
         }
         self.last_conversation.insert(surface, id.to_string());
         changed
+    }
+
+    pub(crate) fn adopt_folder(&mut self, conversation: &str, cwd: Option<&str>) -> bool {
+        let Some(cwd) = cwd.filter(|cwd| Path::new(cwd).is_absolute()) else {
+            return false;
+        };
+        if self
+            .store
+            .get(conversation)
+            .is_some_and(|held| held.folder().is_some())
+        {
+            return false;
+        }
+        self.store
+            .entry(conversation)
+            .set_folder(Some(cwd.to_string()))
+    }
+
+    pub(crate) fn set_folder(&mut self, conversation: &str, folder: &str) -> bool {
+        Path::new(folder).is_absolute()
+            && self
+                .store
+                .entry(conversation)
+                .set_folder(Some(folder.to_string()))
+    }
+
+    pub(crate) fn begin_follow(&mut self, conversation: &str) -> bool {
+        if let Some(rerun) = self.following.get_mut(conversation) {
+            *rerun = true;
+            return false;
+        }
+        self.following.insert(conversation.to_string(), false);
+        true
+    }
+
+    pub(crate) fn finish_follow(&mut self, conversation: &str) -> bool {
+        self.following.remove(conversation).unwrap_or(false)
+    }
+
+    pub(crate) fn is_following(&self, conversation: &str) -> bool {
+        self.following.contains_key(conversation)
+    }
+
+    pub(crate) fn note_followed(&mut self, conversation: &str, at: Instant) {
+        self.followed_at.insert(conversation.to_string(), at);
+    }
+
+    pub(crate) fn followed_age(&self, conversation: &str, now: Instant) -> Option<Duration> {
+        self.followed_at
+            .get(conversation)
+            .map(|at| now.saturating_duration_since(*at))
+    }
+
+    pub(crate) fn followed_branch(&self, conversation: &str) -> Option<&str> {
+        self.followed_branch.get(conversation).map(String::as_str)
+    }
+
+    pub(crate) fn set_followed_branch(&mut self, conversation: &str, branch: &str) {
+        self.followed_branch
+            .insert(conversation.to_string(), branch.to_string());
+    }
+
+    pub(crate) fn forget_branch(&mut self, conversation: &str) {
+        self.followed_branch.remove(conversation);
+    }
+
+    pub(crate) fn await_key(&mut self, key: &str, conversation: &str, surface: u64) {
+        let waiting = self.awaiting_key.entry(key.to_string()).or_default();
+        if !waiting.iter().any(|(held, _)| held == conversation) {
+            waiting.push((conversation.to_string(), surface));
+        }
+    }
+
+    pub(crate) fn take_awaiting(&mut self, key: &str) -> Vec<(String, u64)> {
+        self.awaiting_key.remove(key).unwrap_or_default()
     }
 
     pub(crate) fn seed(&mut self, surface: u64, conversation: &str) {
@@ -141,12 +223,24 @@ impl PaneFlowApp {
     ) {
         let conversation = claude_conversation(terminal, cx);
         let surface = terminal.entity_id().as_u64();
-        if self
+        let mut changed = self
             .fork_links
-            .note_conversation(surface, conversation.as_deref())
-        {
+            .note_conversation(surface, conversation.as_deref());
+        let mut adopted = false;
+        if let Some(id) = conversation.as_deref() {
+            let cwd = terminal
+                .read(cx)
+                .agent_session()
+                .and_then(|recorded| recorded.cwd.clone());
+            adopted = self.fork_links.adopt_folder(id, cwd.as_deref());
+            changed |= adopted;
+        }
+        if changed {
             self.fork_persist_links(cx);
             cx.notify();
+        }
+        if adopted && let Some(id) = conversation {
+            self.fork_follow_folder(&id, surface, cx);
         }
     }
 
@@ -247,6 +341,49 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_conversation_takes_its_session_cwd_as_the_folder_only_once() {
+        let mut links = ForkLinks::load(None);
+        assert!(links.adopt_folder("a", Some("/w/first")));
+        assert!(!links.adopt_folder("a", Some("/w/second")));
+        assert_eq!(
+            links.store().get("a").and_then(|held| held.folder()),
+            Some("/w/first")
+        );
+        assert!(!links.adopt_folder("b", Some("relative/dir")));
+        assert!(!links.adopt_folder("b", None));
+        assert!(links.store().get("b").is_none());
+        assert!(links.set_folder("a", "/w/third"));
+        assert!(!links.set_folder("a", "/w/third"));
+        assert!(!links.set_folder("a", "not/absolute"));
+    }
+
+    #[test]
+    fn a_stop_during_a_follow_marks_one_rerun_instead_of_starting_another() {
+        let mut links = ForkLinks::load(None);
+        assert!(links.begin_follow("a"));
+        assert!(!links.begin_follow("a"));
+        assert!(!links.begin_follow("a"));
+        assert!(links.is_following("a"));
+        assert!(links.finish_follow("a"));
+        assert!(!links.is_following("a"));
+        assert!(links.begin_follow("a"));
+        assert!(!links.finish_follow("a"));
+    }
+
+    #[test]
+    fn an_unconfirmed_key_remembers_each_waiting_conversation_once() {
+        let mut links = ForkLinks::load(None);
+        links.await_key("CXM-1", "a", 1);
+        links.await_key("CXM-1", "a", 1);
+        links.await_key("CXM-1", "b", 2);
+        assert_eq!(
+            links.take_awaiting("CXM-1"),
+            vec![("a".to_string(), 1), ("b".to_string(), 2)]
+        );
+        assert!(links.take_awaiting("CXM-1").is_empty());
     }
 
     #[test]

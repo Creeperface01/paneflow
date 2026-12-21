@@ -4,6 +4,7 @@ pub mod jira;
 mod last_dots;
 mod links;
 mod state_files;
+pub mod transcript;
 mod watch;
 
 pub use declaration::DotOverride;

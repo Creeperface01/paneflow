@@ -519,10 +519,6 @@ impl PaneFlowApp {
             .and_then(|detail| detail.issue.as_ref())
     }
 
-    #[allow(
-        dead_code,
-        reason = "Task 8 asks whether a key is real before it links it"
-    )]
     pub(crate) fn fork_jira_confirmed(
         &mut self,
         key: &JiraKey,
@@ -548,6 +544,7 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn fork_refresh_links(&mut self, cx: &mut Context<Self>) {
+        self.fork_refresh_branch_links(cx);
         if self.fork_jira.conn.is_none() {
             return;
         }
@@ -598,9 +595,12 @@ impl PaneFlowApp {
         self.fork_jira.paused_until = None;
     }
 
-    pub(crate) fn fork_jira_detail_arrived(&mut self, _key: &JiraKey, cx: &mut Context<Self>) {
+    pub(crate) fn fork_jira_detail_arrived(&mut self, key: &JiraKey, cx: &mut Context<Self>) {
         self.fork_jira_persist_cache(cx);
         cx.notify();
+        for (conversation, surface) in self.fork_links.take_awaiting(key.as_str()) {
+            self.fork_follow_folder(&conversation, surface, cx);
+        }
     }
 
     fn fork_jira_fetch(&mut self, key: &JiraKey, cx: &mut Context<Self>) {
@@ -705,10 +705,6 @@ const PAUSE_SECS: u64 = 300;
 const DETAIL_FETCHES_PER_TICK: usize = 4;
 const DETAIL_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 
-#[allow(
-    dead_code,
-    reason = "fork_jira_confirmed, used from Task 8, is its caller"
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailLookup {
     Known(bool),
@@ -747,10 +743,6 @@ fn detail_needs_fetch(
     !inflight.contains(key) && confirmed(cache, key, now).is_none()
 }
 
-#[allow(
-    dead_code,
-    reason = "fork_jira_confirmed, used from Task 8, is its caller"
-)]
 fn detail_lookup(
     connected: bool,
     cache: &JiraCache,
