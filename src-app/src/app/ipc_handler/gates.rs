@@ -113,6 +113,7 @@ pub(super) fn capabilities_value(scripting: bool, orchestration: bool) -> serde_
         "surface.status",
         "fleet.list",
         "events.subscribe",
+        "fork.link",
         crate::tmux_compat::METHOD,
     ];
     serde_json::json!({

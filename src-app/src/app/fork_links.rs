@@ -110,7 +110,7 @@ pub(crate) fn tab_links(store: &LinkStore, conversations: &[String]) -> TabLinks
     merged
 }
 
-fn claude_conversation(terminal: &Entity<TerminalView>, cx: &App) -> Option<String> {
+pub(crate) fn claude_conversation(terminal: &Entity<TerminalView>, cx: &App) -> Option<String> {
     let view = terminal.read(cx);
     if view.conversation_agent() != Some(TerminalAgent::ClaudeCode) {
         return None;

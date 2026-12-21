@@ -80,6 +80,8 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/app/bootstrap.rs` | `PaneFlowApp::new`, the struct literal | Loads `<home>/fork/links.json` into `fork_links`, the fork's only read of it |
 | `src-app/src/app/bootstrap.rs` | `PaneFlowApp::new`, after `fork_prune_waiting` | Calls `fork_links_seed`, which records each pane's conversation and drops links of conversations no pane records or waits for |
 | `src-app/src/app/event_handlers/mod.rs` | `handle_terminal_event`, the `AgentSessionChanged` arm (second change) | Calls `fork_links_note_terminal` after `fork_agent_session_changed`: lands a held launch link on the pane's conversation and carries links over when a pane starts a new conversation |
+| `src-app/src/app/ipc_handler/mod.rs` | module list, `mod fork_link`; `handle_ipc`, the `"fork.link"` arm | Declares the fork's IPC module and routes `fork.link` to `fork_handle_link` |
+| `src-app/src/app/ipc_handler/gates.rs` | `capabilities_value` | Lists `fork.link` among the methods |
 
 ## Dev build
 

@@ -23,6 +23,7 @@ use crate::workspace::{Tab, Workspace, next_workspace_id_in};
 use crate::{PaneFlowApp, ai_types};
 
 mod agent_frames;
+mod fork_link;
 mod gates;
 mod jsonrpc;
 mod params;
@@ -177,6 +178,7 @@ impl PaneFlowApp {
                 ),
                 ipc_orchestration_enabled(),
             )),
+            "fork.link" => IpcReply::Ready(self.fork_handle_link(params, cx)),
             "surface.read" => self.surface_read_reply(params, cx),
             "surface.search" => self.surface_search_reply(params, cx),
             "surface.split" => self.surface_split_reply(params, cx),
