@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity};
-use paneflow_fork::{LinkValue, PrUrl, jira_key_in_branch};
+use paneflow_fork::{JiraKey, LinkValue, PrUrl, jira_key_in_branch};
 
 use crate::PaneFlowApp;
 use crate::app::fork_links::{ForkLinks, claude_conversation};
@@ -48,6 +48,34 @@ pub(crate) struct ForkPrInfo {
     entries: HashMap<String, PrEntry>,
     inflight: HashSet<String>,
     backoff_until: Option<Instant>,
+    list_ok: HashMap<ListKey, Instant>,
+    list_failed: HashMap<ListKey, Instant>,
+    view_failed: HashMap<String, Instant>,
+}
+
+type ListKey = (String, String);
+
+fn list_key(checkout: &Path, branch: &str) -> ListKey {
+    (checkout.to_string_lossy().into_owned(), branch.to_string())
+}
+
+#[derive(Clone, Debug, Default)]
+struct ListGate {
+    global: bool,
+    skip: HashSet<ListKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GhError {
+    Spawn,
+    Failed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListRead {
+    Skipped,
+    Listed(Vec<PrInfo>),
+    Failed,
 }
 
 impl ForkPrInfo {
@@ -75,6 +103,52 @@ impl ForkPrInfo {
 
     fn retain_shown(&mut self, shown: &HashSet<String>) {
         self.entries.retain(|url, _| shown.contains(url));
+        self.view_failed.retain(|url, _| shown.contains(url));
+    }
+
+    fn within(at: Option<&Instant>, now: Instant, span: Duration) -> bool {
+        at.is_some_and(|at| now.saturating_duration_since(*at) < span)
+    }
+
+    fn list_gate(&self, now: Instant) -> ListGate {
+        let skip = self
+            .list_ok
+            .iter()
+            .filter(|(_, at)| Self::within(Some(at), now, PR_INFO_TTL))
+            .chain(
+                self.list_failed
+                    .iter()
+                    .filter(|(_, at)| Self::within(Some(at), now, GH_BACKOFF)),
+            )
+            .map(|(key, _)| key.clone())
+            .collect();
+        ListGate {
+            global: self.backing_off(now),
+            skip,
+        }
+    }
+
+    fn note_list(&mut self, key: ListKey, ok: bool, now: Instant) {
+        if ok {
+            self.list_failed.remove(&key);
+            self.list_ok.insert(key, now);
+        } else {
+            self.list_failed.insert(key, now);
+        }
+    }
+
+    fn note_view_failure(&mut self, url: &PrUrl, now: Instant) {
+        self.view_failed.insert(url.url(), now);
+        self.store(url, None, now);
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.list_ok
+            .retain(|_, at| Self::within(Some(at), now, PR_INFO_TTL));
+        self.list_failed
+            .retain(|_, at| Self::within(Some(at), now, GH_BACKOFF));
+        self.view_failed
+            .retain(|_, at| Self::within(Some(at), now, GH_BACKOFF));
     }
 
     fn due(&self, shown: &[PrUrl], now: Instant) -> Vec<PrUrl> {
@@ -86,7 +160,10 @@ impl ForkPrInfo {
             if due.len() == PR_FETCHES_PER_TICK {
                 break;
             }
-            if self.is_stale(url, now) && !self.inflight.contains(&url.url()) && !due.contains(url)
+            if self.is_stale(url, now)
+                && !self.inflight.contains(&url.url())
+                && !Self::within(self.view_failed.get(&url.url()), now, GH_BACKOFF)
+                && !due.contains(url)
             {
                 due.push(url.clone());
             }
@@ -217,25 +294,28 @@ fn view_command(url: &PrUrl, space_env: &[(String, String)]) -> std::process::Co
     cmd
 }
 
-fn run_gh(cmd: std::process::Command) -> Result<serde_json::Value, ()> {
-    let out =
-        paneflow_process::run_with_timeout(cmd, GH_DEADLINE, GH_STDOUT_CAP).map_err(|_| ())?;
+fn run_gh(cmd: std::process::Command) -> Result<serde_json::Value, GhError> {
+    let out = paneflow_process::run_with_timeout(cmd, GH_DEADLINE, GH_STDOUT_CAP)
+        .map_err(|_| GhError::Spawn)?;
     if !out.status.success() {
         log::debug!("gh failed: {}", String::from_utf8_lossy(&out.stderr).trim());
-        return Err(());
+        return Err(GhError::Failed);
     }
-    serde_json::from_slice(&out.stdout).map_err(|_| ())
+    serde_json::from_slice(&out.stdout).map_err(|_| GhError::Failed)
 }
 
 fn branch_pull_requests(
     checkout: &Path,
     branch: &str,
     space_env: &[(String, String)],
-) -> Result<Vec<PrInfo>, ()> {
+) -> Result<Vec<PrInfo>, GhError> {
     run_gh(branch_command(checkout, branch, space_env)).map(|body| parse_pr_rows(&body))
 }
 
-fn pull_request_info(url: &PrUrl, space_env: &[(String, String)]) -> Result<Option<PrInfo>, ()> {
+fn pull_request_info(
+    url: &PrUrl,
+    space_env: &[(String, String)],
+) -> Result<Option<PrInfo>, GhError> {
     let body = run_gh(view_command(url, space_env))?;
     Ok(parse_pr_rows(&serde_json::Value::Array(vec![body]))
         .into_iter()
@@ -244,23 +324,85 @@ fn pull_request_info(url: &PrUrl, space_env: &[(String, String)]) -> Result<Opti
 
 struct FollowRead {
     folder: FolderBranch,
-    prs: Option<Result<Vec<PrInfo>, ()>>,
+    list: ListRead,
+    spawn_failed: bool,
 }
 
 fn read_follow(
     folder: &Path,
     shared_checkout: &Path,
     space_env: &[(String, String)],
-    run_gh: bool,
+    gate: &ListGate,
 ) -> FollowRead {
     let folder = folder_branch(folder, shared_checkout);
-    let prs = match &folder {
-        FolderBranch::Branch { checkout, branch } if run_gh => {
-            Some(branch_pull_requests(checkout, branch, space_env))
+    let mut spawn_failed = false;
+    let list = match &folder {
+        FolderBranch::Branch { checkout, branch }
+            if !gate.global && !gate.skip.contains(&list_key(checkout, branch)) =>
+        {
+            match branch_pull_requests(checkout, branch, space_env) {
+                Ok(rows) => ListRead::Listed(rows),
+                Err(error) => {
+                    spawn_failed = error == GhError::Spawn;
+                    ListRead::Failed
+                }
+            }
         }
-        _ => None,
+        _ => ListRead::Skipped,
     };
-    FollowRead { folder, prs }
+    FollowRead {
+        folder,
+        list,
+        spawn_failed,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BranchValues {
+    values: Vec<LinkValue>,
+    awaiting: Option<JiraKey>,
+}
+
+fn branch_values(
+    branch: Option<&str>,
+    list: &ListRead,
+    held_prs: &[PrUrl],
+    held_jira: &[JiraKey],
+    followed_branch: Option<&str>,
+    mut confirmed: impl FnMut(&JiraKey) -> Option<bool>,
+) -> BranchValues {
+    let mut out = BranchValues {
+        values: Vec::new(),
+        awaiting: None,
+    };
+    let Some(branch) = branch else {
+        return out;
+    };
+    match list {
+        ListRead::Listed(rows) => {
+            out.values
+                .extend(rows.iter().map(|info| LinkValue::Pr(info.url.clone())));
+        }
+        ListRead::Skipped | ListRead::Failed => {
+            if followed_branch.is_none_or(|held| held == branch) {
+                out.values
+                    .extend(held_prs.iter().cloned().map(LinkValue::Pr));
+            }
+        }
+    }
+    if let Some(key) = jira_key_in_branch(branch) {
+        match confirmed(&key) {
+            Some(true) => out.values.push(LinkValue::Jira(key)),
+            Some(false) => {}
+            None => {
+                if held_jira.contains(&key) {
+                    out.values.push(LinkValue::Jira(key.clone()));
+                }
+                out.awaiting = Some(key);
+            }
+        }
+    }
+    out
 }
 
 fn due_follows(links: &ForkLinks, live: &[(String, u64)], now: Instant) -> Vec<(String, u64)> {
@@ -320,11 +462,11 @@ impl PaneFlowApp {
             self.fork_links.finish_follow(conversation);
             return;
         };
-        let run_gh = !self.fork_links.pr_info.backing_off(Instant::now());
+        let gate = self.fork_links.pr_info.list_gate(Instant::now());
         let conversation = conversation.to_string();
         cx.spawn(async move |this, cx| {
             let read =
-                smol::unblock(move || read_follow(&folder, &shared, &space_env, run_gh)).await;
+                smol::unblock(move || read_follow(&folder, &shared, &space_env, &gate)).await;
             let _ = this.update(cx, |app, cx| {
                 app.fork_follow_applied(&conversation, surface, read, cx);
             });
@@ -342,53 +484,58 @@ impl PaneFlowApp {
         let rerun = self.fork_links.finish_follow(conversation);
         let now = Instant::now();
         self.fork_links.note_followed(conversation, now);
-        let mut values: Vec<LinkValue> = Vec::new();
-        match read.folder {
-            FolderBranch::Skip => self.fork_links.forget_branch(conversation),
-            FolderBranch::Branch { branch, .. } => {
-                match read.prs {
-                    Some(Ok(rows)) => {
-                        for info in rows {
-                            values.push(LinkValue::Pr(info.url.clone()));
-                            self.fork_links
-                                .pr_info
-                                .store(&info.url.clone(), Some(info), now);
-                        }
-                        self.fork_links.set_followed_branch(conversation, &branch);
-                    }
-                    failed => {
-                        if matches!(failed, Some(Err(()))) {
-                            self.fork_links.pr_info.start_backoff(now);
-                        }
-                        if self.fork_links.followed_branch(conversation) == Some(branch.as_str())
-                            && let Some(held) = self.fork_links.store().get(conversation)
-                        {
-                            values.extend(
-                                held.pull_requests().into_iter().cloned().map(LinkValue::Pr),
-                            );
-                        }
+        let branch = match &read.folder {
+            FolderBranch::Skip => None,
+            FolderBranch::Branch { branch, .. } => Some(branch.clone()),
+        };
+        if let FolderBranch::Branch { checkout, branch } = &read.folder {
+            let key = list_key(checkout, branch);
+            match &read.list {
+                ListRead::Listed(rows) => {
+                    self.fork_links.pr_info.note_list(key, true, now);
+                    for info in rows {
+                        self.fork_links
+                            .pr_info
+                            .store(&info.url.clone(), Some(info.clone()), now);
                     }
                 }
-                if let Some(key) = jira_key_in_branch(&branch) {
-                    let already = self
-                        .fork_links
-                        .store()
-                        .get(conversation)
-                        .is_some_and(|held| held.jira_keys().iter().any(|held| **held == key));
-                    match self.fork_jira_confirmed(&key, cx) {
-                        Some(true) => values.push(LinkValue::Jira(key)),
-                        Some(false) => {}
-                        None => {
-                            self.fork_links
-                                .await_key(key.as_str(), conversation, surface);
-                            if already {
-                                values.push(LinkValue::Jira(key));
-                            }
-                        }
-                    }
-                }
+                ListRead::Failed if read.spawn_failed => self.fork_links.pr_info.start_backoff(now),
+                ListRead::Failed => self.fork_links.pr_info.note_list(key, false, now),
+                ListRead::Skipped => {}
             }
+        } else {
+            self.fork_links.forget_branch(conversation);
         }
+        let (held_prs, held_jira) =
+            self.fork_links
+                .store()
+                .get(conversation)
+                .map_or((Vec::new(), Vec::new()), |held| {
+                    (
+                        held.pull_requests().into_iter().cloned().collect(),
+                        held.jira_keys().into_iter().cloned().collect(),
+                    )
+                });
+        let followed = self
+            .fork_links
+            .followed_branch(conversation)
+            .map(str::to_string);
+        let decided = branch_values(
+            branch.as_deref(),
+            &read.list,
+            &held_prs,
+            &held_jira,
+            followed.as_deref(),
+            |key| self.fork_jira_confirmed(key, cx),
+        );
+        if let Some(key) = &decided.awaiting {
+            self.fork_links
+                .await_key(key.as_str(), conversation, surface);
+        }
+        if let (Some(branch), ListRead::Listed(_)) = (&branch, &read.list) {
+            self.fork_links.set_followed_branch(conversation, branch);
+        }
+        let values = decided.values;
         let changed = self
             .fork_links
             .store_mut()
@@ -441,6 +588,7 @@ impl PaneFlowApp {
         }
         let names: HashSet<String> = shown.iter().map(PrUrl::url).collect();
         self.fork_links.pr_info.retain_shown(&names);
+        self.fork_links.pr_info.prune(now);
         for url in self.fork_links.pr_info.due(&shown, now) {
             let space_env = envs.get(&url.url()).cloned().unwrap_or_default();
             self.fork_fetch_pr_info(url, space_env, cx);
@@ -465,7 +613,8 @@ impl PaneFlowApp {
                         app.fork_links.pr_info.store(&url, info, now);
                         cx.notify();
                     }
-                    Err(()) => app.fork_links.pr_info.start_backoff(now),
+                    Err(GhError::Spawn) => app.fork_links.pr_info.start_backoff(now),
+                    Err(GhError::Failed) => app.fork_links.pr_info.note_view_failure(&url, now),
                 }
             });
         })
@@ -722,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_gh_backs_off_for_ten_minutes_and_stops_every_lookup() {
+    fn a_gh_spawn_failure_blocks_every_lookup_for_ten_minutes() {
         let start = Instant::now();
         let mut cache = ForkPrInfo::default();
         let shown = [pr_url(1)];
@@ -798,5 +947,161 @@ mod tests {
         );
         let due = due_follows(&links, &live, start + Duration::from_secs(300));
         assert_eq!(due[0].0, "c0");
+    }
+
+    fn info(number: u64, state: PrState) -> PrInfo {
+        PrInfo {
+            url: pr_url(number),
+            title: "t".to_string(),
+            state,
+        }
+    }
+
+    fn key(raw: &str) -> JiraKey {
+        JiraKey::parse(raw).expect("key")
+    }
+
+    #[test]
+    fn a_failing_list_for_one_branch_does_not_block_another_branch() {
+        let start = Instant::now();
+        let mut cache = ForkPrInfo::default();
+        let a = list_key(Path::new("/w/a"), "feature/a");
+        let b = list_key(Path::new("/w/a"), "feature/b");
+        cache.note_list(a.clone(), false, start);
+        let gate = cache.list_gate(start + Duration::from_secs(599));
+        assert!(!gate.global);
+        assert!(gate.skip.contains(&a));
+        assert!(!gate.skip.contains(&b));
+        assert!(
+            cache
+                .list_gate(start + Duration::from_secs(600))
+                .skip
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_fresh_list_is_not_repeated_until_five_minutes_pass() {
+        let start = Instant::now();
+        let mut cache = ForkPrInfo::default();
+        let a = list_key(Path::new("/w/a"), "feature/a");
+        cache.note_list(a.clone(), true, start);
+        assert!(
+            cache
+                .list_gate(start + Duration::from_secs(299))
+                .skip
+                .contains(&a)
+        );
+        assert!(
+            !cache
+                .list_gate(start + Duration::from_secs(300))
+                .skip
+                .contains(&a)
+        );
+    }
+
+    #[test]
+    fn a_failing_view_for_one_url_does_not_block_another_and_waits_ten_minutes() {
+        let start = Instant::now();
+        let mut cache = ForkPrInfo::default();
+        let shown = [pr_url(1), pr_url(2)];
+        cache.note_view_failure(&pr_url(1), start);
+        assert!(!cache.backing_off(start));
+        let later = start + Duration::from_secs(400);
+        assert_eq!(cache.due(&shown, later), vec![pr_url(2)]);
+        assert_eq!(cache.get(&pr_url(1)), None);
+        let after = start + Duration::from_secs(600);
+        assert_eq!(cache.due(&shown, after), shown.to_vec());
+        cache.prune(after);
+        assert!(cache.view_failed.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_just_ran_marks_its_pull_requests_fresh_for_the_view_pass() {
+        let start = Instant::now();
+        let mut cache = ForkPrInfo::default();
+        cache.store(&pr_url(1), Some(info(1, PrState::Open)), start);
+        assert!(
+            cache
+                .due(&[pr_url(1)], start + Duration::from_secs(10))
+                .is_empty()
+        );
+    }
+
+    fn held(numbers: &[u64]) -> Vec<PrUrl> {
+        numbers.iter().copied().map(pr_url).collect()
+    }
+
+    #[test]
+    fn a_failed_or_skipped_list_keeps_the_previous_pull_requests() {
+        for list in [ListRead::Failed, ListRead::Skipped] {
+            for followed in [Some("feature/a"), None] {
+                let out = branch_values(
+                    Some("feature/a"),
+                    &list,
+                    &held(&[1, 2]),
+                    &[],
+                    followed,
+                    |_| None,
+                );
+                assert_eq!(
+                    out.values,
+                    vec![LinkValue::Pr(pr_url(1)), LinkValue::Pr(pr_url(2))],
+                    "{list:?} {followed:?}"
+                );
+            }
+            let out = branch_values(
+                Some("feature/b"),
+                &list,
+                &held(&[1]),
+                &[],
+                Some("feature/a"),
+                |_| None,
+            );
+            assert!(out.values.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_listed_set_replaces_the_branch_links_and_a_skip_clears_them() {
+        let list = ListRead::Listed(vec![info(5, PrState::Open), info(6, PrState::Merged)]);
+        let out = branch_values(
+            Some("feature/b"),
+            &list,
+            &held(&[1]),
+            &[],
+            Some("feature/a"),
+            |_| None,
+        );
+        assert_eq!(
+            out.values,
+            vec![LinkValue::Pr(pr_url(5)), LinkValue::Pr(pr_url(6))]
+        );
+        let out = branch_values(
+            None,
+            &list,
+            &held(&[1]),
+            &[key("CXM-1")],
+            Some("feature/a"),
+            |_| Some(true),
+        );
+        assert!(out.values.is_empty());
+        assert_eq!(out.awaiting, None);
+    }
+
+    #[test]
+    fn a_jira_key_in_the_branch_links_only_after_jira_confirms_it() {
+        let list = ListRead::Listed(Vec::new());
+        let branch = Some("feature/CXM-12-x");
+        let out = branch_values(branch, &list, &[], &[], None, |_| Some(true));
+        assert_eq!(out.values, vec![LinkValue::Jira(key("CXM-12"))]);
+        let out = branch_values(branch, &list, &[], &[], None, |_| Some(false));
+        assert!(out.values.is_empty() && out.awaiting.is_none());
+        let out = branch_values(branch, &list, &[], &[], None, |_| None);
+        assert!(out.values.is_empty());
+        assert_eq!(out.awaiting, Some(key("CXM-12")));
+        let out = branch_values(branch, &list, &[], &[key("CXM-12")], None, |_| None);
+        assert_eq!(out.values, vec![LinkValue::Jira(key("CXM-12"))]);
+        assert_eq!(out.awaiting, Some(key("CXM-12")));
     }
 }
