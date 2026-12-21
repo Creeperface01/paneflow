@@ -328,9 +328,11 @@ each session works on would never be read.
   query and the first-message template *(my call: one place; Jan agreed to "paste it once in
   Settings")*.
 - **The token** goes into the macOS Keychain and is never shown again: the field shows "saved" with
-  a Replace and a Remove button. On Linux and Windows the fork reads it from the environment
-  variable `PANEFLOW_JIRA_API_TOKEN` and says so in the section *(my call: the fork's only target
-  is macOS)*.
+  a Replace and a Remove button. It is stored through GPUI's credential API
+  (`cx.write_credentials`, keyed by the site URL with the email as the account), which is the
+  Keychain on macOS and the platform's secret store on Linux and Windows, so no new dependency is
+  needed. A non-empty `PANEFLOW_JIRA_API_TOKEN` environment variable overrides it on every platform,
+  and the section says so *(my call; refined while planning, after finding GPUI's credential API)*.
 - **Site, email, JQL and template** are stored in a fork file, `<home>/fork/jira.json`, not in
   `paneflow.json`, so upstream's config schema is untouched *(my call)*.
 - **Requests** use Jira Cloud's REST API v3 with basic auth (email and token): the JQL search
@@ -348,7 +350,9 @@ All in fork files under `<home>/fork/`, written atomically off the render thread
   fetched.
 - The rail's open state, in one of these or its own small file.
 
-A conversation's entry goes when its tab closes, as the waiting list's does *(my call)*.
+A conversation's entry goes at the next startup once no restored tab records its conversation
+*(my call; refined while planning, so a tab reopened from the undo history within a run keeps its
+links)*.
 
 ### 8. Expected hook points
 
