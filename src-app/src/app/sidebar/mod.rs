@@ -4,6 +4,7 @@ pub(crate) mod context_menu;
 pub(crate) mod customize_menu;
 mod drop;
 mod folder_glyph;
+pub(crate) mod fork_chips;
 mod fork_dot;
 pub(crate) mod keyboard;
 mod lane;

@@ -1,8 +1,3 @@
-#![allow(
-    dead_code,
-    reason = "the link chips, rail and tools that read the store arrive in the next tasks"
-)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +8,7 @@ use paneflow_fork::{JiraKey, LinkSource, LinkStore, LinkValue, PrUrl, links_path
 use crate::PaneFlowApp;
 use crate::agent_launcher::TerminalAgent;
 use crate::app::fork_resume::{FileSnapshot, ForkResume, WriteOrder, read_fork_file};
+use crate::app::sidebar::fork_chips::ChipMenu;
 use crate::terminal::TerminalView;
 use crate::workspace::{Tab, Workspace};
 
@@ -23,6 +19,7 @@ pub(crate) struct ForkLinks {
     order: Arc<WriteOrder>,
     last_conversation: HashMap<u64, String>,
     pending_launch: HashMap<u64, LinkValue>,
+    pub(crate) chip_menu: Option<ChipMenu>,
 }
 
 impl ForkLinks {
@@ -48,6 +45,10 @@ impl ForkLinks {
         &mut self.store
     }
 
+    #[allow(
+        dead_code,
+        reason = "a Claude tab started from an issue holds its link from Task 10"
+    )]
     pub(crate) fn hold_launch(&mut self, surface: u64, value: LinkValue) {
         self.pending_launch.insert(surface, value);
     }
@@ -177,6 +178,10 @@ impl PaneFlowApp {
         tab_links(self.fork_links.store(), &tab_conversations(tab, cx))
     }
 
+    #[allow(
+        dead_code,
+        reason = "the Jira rail finds the tabs of an issue from Task 9"
+    )]
     pub(crate) fn fork_tabs_with_jira_key(&self, key: &JiraKey, cx: &App) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         for (ws_idx, ws) in self.workspaces.iter().enumerate() {

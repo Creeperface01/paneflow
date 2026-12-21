@@ -374,7 +374,6 @@ impl PaneFlowApp {
         self.fork_jira.conn.is_some()
     }
 
-    #[allow(dead_code, reason = "the tab chips open issues from Task 6")]
     pub(crate) fn fork_jira_browse_url(&self, key: &JiraKey) -> Option<String> {
         self.fork_jira
             .settings
