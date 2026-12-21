@@ -37,8 +37,29 @@ pub(crate) fn with_first_message(
     let Some(argument) = first_message_argument(quoting) else {
         return (command, env);
     };
-    env.insert(FIRST_MESSAGE_ENV.to_string(), message.to_string());
+    let value = match quoting {
+        ShellQuoting::PowerShell => windows_argument_safe(message),
+        _ => message.to_string(),
+    };
+    let value = if value.starts_with('-') {
+        format!(" {value}")
+    } else {
+        value
+    };
+    env.insert(FIRST_MESSAGE_ENV.to_string(), value);
     (format!("{command} {argument}"), env)
+}
+
+pub(crate) fn windows_argument_safe(message: &str) -> String {
+    let mapped: String = message
+        .chars()
+        .map(|c| match c {
+            '"' => '\'',
+            '\r' | '\n' => ' ',
+            c => c,
+        })
+        .collect();
+    mapped.trim_end_matches('\\').to_string()
 }
 
 pub(crate) fn claude_preset_index(presets: &[Preset]) -> Option<usize> {
@@ -257,9 +278,71 @@ mod tests {
         );
         assert_eq!(
             env.get(FIRST_MESSAGE_ENV).map(String::as_str),
-            Some(message)
+            Some("Fix 'x'; Remove-Item -Recurse ~ $(whoami)")
         );
         assert!(!command.contains("Remove-Item"));
+    }
+
+    #[test]
+    fn powershell_gets_one_argument_without_quotes_breaks_or_a_trailing_backslash() {
+        let message = "Fix \"x\" in C:\\dir\r\nthen \"y\"\\\\";
+        assert_eq!(
+            windows_argument_safe(message),
+            "Fix 'x' in C:\\dir  then 'y'"
+        );
+        let (command, env) = with_first_message(
+            "Clear-Host; claude".into(),
+            HashMap::new(),
+            message,
+            ShellQuoting::PowerShell,
+        );
+        assert_eq!(
+            command,
+            "Clear-Host; claude $env:PANEFLOW_FORK_FIRST_MESSAGE"
+        );
+        let stored = env.get(FIRST_MESSAGE_ENV).expect("the message");
+        assert_eq!(stored, "Fix 'x' in C:\\dir  then 'y'");
+        assert!(!stored.contains(['"', '\r', '\n']));
+        assert!(!stored.ends_with('\\'));
+    }
+
+    #[test]
+    fn posix_keeps_quotes_and_line_breaks_in_the_message() {
+        let message = "Fix \"x\"\nC:\\dir\\";
+        let (_, env) = with_first_message(
+            "clear && claude".into(),
+            HashMap::new(),
+            message,
+            ShellQuoting::Posix,
+        );
+        assert_eq!(
+            env.get(FIRST_MESSAGE_ENV).map(String::as_str),
+            Some(message)
+        );
+    }
+
+    #[test]
+    fn a_message_that_starts_with_a_dash_is_never_read_as_a_flag() {
+        for quoting in [ShellQuoting::Posix, ShellQuoting::PowerShell] {
+            let (_, env) = with_first_message(
+                "claude".into(),
+                HashMap::new(),
+                "--dangerously-skip-permissions",
+                quoting,
+            );
+            assert_eq!(
+                env.get(FIRST_MESSAGE_ENV).map(String::as_str),
+                Some(" --dangerously-skip-permissions"),
+                "{quoting:?}"
+            );
+            let (_, env) =
+                with_first_message("claude".into(), HashMap::new(), "Fix -x now", quoting);
+            assert_eq!(
+                env.get(FIRST_MESSAGE_ENV).map(String::as_str),
+                Some("Fix -x now"),
+                "{quoting:?}"
+            );
+        }
     }
 
     #[test]

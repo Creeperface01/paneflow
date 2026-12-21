@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,6 +54,18 @@ impl ForkLinks {
 
     pub(crate) fn hold_launch(&mut self, surface: u64, value: LinkValue) {
         self.pending_launch.insert(surface, value);
+    }
+
+    pub(crate) fn tab_has_jira_key(
+        &self,
+        links: &TabLinks,
+        surfaces: &HashSet<u64>,
+        key: &JiraKey,
+    ) -> bool {
+        links.jira.contains(key)
+            || surfaces.iter().any(|surface| {
+                matches!(self.pending_launch.get(surface), Some(LinkValue::Jira(held)) if held == key)
+            })
     }
 
     pub(crate) fn note_conversation(&mut self, surface: u64, conversation: Option<&str>) -> bool {
@@ -276,7 +288,11 @@ impl PaneFlowApp {
         let mut found = Vec::new();
         for (ws_idx, ws) in self.workspaces.iter().enumerate() {
             for (tab_idx, tab) in ws.tabs().iter().enumerate() {
-                if self.fork_tab_links(ws, tab, cx).jira.contains(key) {
+                let links = self.fork_tab_links(ws, tab, cx);
+                if self
+                    .fork_links
+                    .tab_has_jira_key(&links, &tab.surface_ids(cx), key)
+                {
                     found.push((ws_idx, tab_idx));
                 }
             }
@@ -391,6 +407,27 @@ mod tests {
         assert!(links.note_conversation(7, Some("b")));
         links.note_conversation(8, Some("c"));
         assert!(keys(&links, "c").is_empty());
+    }
+
+    #[test]
+    fn a_tab_still_starting_has_the_issue_it_was_launched_for() {
+        let mut links = ForkLinks::load(None);
+        links.hold_launch(7, jira("CXM-1"));
+        links.hold_launch(8, pr("https://github.com/o/r/pull/5"));
+        let key = JiraKey::parse("CXM-1").expect("key");
+        let other = JiraKey::parse("CXM-2").expect("key");
+        let no_links = || tab_links(&LinkStore::default(), &[]);
+        let starting = HashSet::from([7, 9]);
+        assert!(links.tab_has_jira_key(&no_links(), &starting, &key));
+        assert!(!links.tab_has_jira_key(&no_links(), &starting, &other));
+        assert!(!links.tab_has_jira_key(&no_links(), &HashSet::from([8]), &key));
+        assert!(!links.tab_has_jira_key(&no_links(), &HashSet::new(), &key));
+        let mut store = LinkStore::default();
+        store.entry("b").add(jira("CXM-2"), LinkSource::Claude);
+        let linked = tab_links(&store, &["b".to_string()]);
+        assert!(links.tab_has_jira_key(&linked, &HashSet::new(), &other));
+        assert!(links.note_conversation(7, Some("a")));
+        assert!(!links.tab_has_jira_key(&no_links(), &starting, &key));
     }
 
     #[test]
