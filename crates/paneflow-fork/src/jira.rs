@@ -468,6 +468,15 @@ mod tests {
     }
 
     #[test]
+    fn the_jira_token_env_never_reaches_a_pane() {
+        assert!(paneflow_host::env::INHERITED_AGENT_SESSION_ENV.contains(&TOKEN_ENV));
+        assert!(paneflow_host::env::is_inherited_agent_session_env_key(
+            TOKEN_ENV
+        ));
+        assert!(paneflow_host::env::is_forbidden_child_env_key(TOKEN_ENV));
+    }
+
+    #[test]
     fn basic_auth_encodes_email_and_token() {
         assert_eq!(basic_auth("a@b.c", "t"), "Basic YUBiLmM6dA==");
     }

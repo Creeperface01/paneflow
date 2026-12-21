@@ -151,6 +151,29 @@ fn detach_lonely_windows_console_for_gui_launch(is_scriptable_invocation: bool) 
 
 const DEFAULT_LOG_FILTER: &str = "warn,gpui_wgpu::wgpu_context=info,wgpu_hal=off,naga=warn,gpui_apple::text_system=error,zbus=warn,zbus::proxy=error,tracing::span=warn";
 
+const REQUEST_BYTE_DUMP_TARGETS: &[&str] = &["ureq_proto", "ureq_proto::util"];
+
+fn desktop_logger<'a>(env: impl Fn() -> env_logger::Env<'a>) -> env_logger::Logger {
+    let requested = env_logger::Builder::from_env(env()).build();
+    let mut builder = env_logger::Builder::from_env(env());
+    for target in REQUEST_BYTE_DUMP_TARGETS {
+        let wanted = log::Level::iter()
+            .filter(|level| {
+                log::Log::enabled(
+                    &requested,
+                    &log::Metadata::builder()
+                        .target(target)
+                        .level(*level)
+                        .build(),
+                )
+            })
+            .max()
+            .map_or(log::LevelFilter::Off, |level| level.to_level_filter());
+        builder.filter_module(target, wanted.min(log::LevelFilter::Debug));
+    }
+    builder.build()
+}
+
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const DESKTOP_MALLOC_ARENAS: i32 = 2;
 
@@ -266,10 +289,8 @@ pub(crate) fn run() {
 
     unsafe { agents::parent_guard::scrub_claudecode_env_before_threads() };
 
-    let logger = env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER),
-    )
-    .build();
+    let logger =
+        desktop_logger(|| env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER));
     let max_level = logger.filter();
     if log::set_boxed_logger(Box::new(crate::probe_log::ProbeAwareLogger::new(
         logger,
@@ -561,7 +582,7 @@ mod windows_startup_console_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_LOG_FILTER, MAIN_WINDOW_TITLE, main_window_titlebar,
+        DEFAULT_LOG_FILTER, MAIN_WINDOW_TITLE, desktop_logger, main_window_titlebar,
         should_extract_mcp_bridge_for_cli, should_load_login_shell_env_for_startup,
     };
 
@@ -581,6 +602,52 @@ mod tests {
             &logger,
             &log::Metadata::builder().target(target).level(level).build(),
         )
+    }
+
+    fn desktop_logs(filters: &str, target: &str, level: log::Level) -> bool {
+        let logger = desktop_logger(|| {
+            env_logger::Env::default().filter_or("PANEFLOW_TEST_LOG_FILTER_NEVER_SET", filters)
+        });
+        log::Log::enabled(
+            &logger,
+            &log::Metadata::builder().target(target).level(level).build(),
+        )
+    }
+
+    #[test]
+    fn no_log_filter_turns_on_the_request_byte_dump() {
+        for filters in [
+            "trace",
+            "ureq_proto=trace",
+            "ureq_proto::util=trace",
+            "warn,ureq_proto=trace,ureq_proto::util=trace",
+        ] {
+            assert!(
+                !desktop_logs(filters, "ureq_proto::util", log::Level::Trace),
+                "{filters}"
+            );
+            assert!(
+                desktop_logs(filters, "ureq_proto::util", log::Level::Debug),
+                "{filters}"
+            );
+        }
+        assert!(desktop_logs("trace", "paneflow_app", log::Level::Trace));
+        assert!(desktop_logs("trace", "ureq", log::Level::Trace));
+        assert!(!desktop_logs(
+            DEFAULT_LOG_FILTER,
+            "ureq_proto::client",
+            log::Level::Debug
+        ));
+        assert!(desktop_logs(
+            DEFAULT_LOG_FILTER,
+            "ureq_proto::util",
+            log::Level::Warn
+        ));
+        assert!(!desktop_logs(
+            "ureq_proto=off",
+            "ureq_proto::util",
+            log::Level::Error
+        ));
     }
 
     #[test]

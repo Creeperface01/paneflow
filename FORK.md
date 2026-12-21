@@ -94,6 +94,8 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/settings/search.rs` | `section_copies`, `section_headers`; `mod tests`: `every_section_matches_the_empty_query` | Settings search finds the Jira rows; the test lists the new section |
 | `src-app/src/settings/tabs/mod.rs` | module list | Declares `fork_jira` |
 | `src-app/src/settings/tabs/agents.rs` | `editor_row` | `pub(crate)`, so the Jira section uses the agent-profile editor's rows |
+| `crates/paneflow-host/src/env.rs` | `INHERITED_AGENT_SESSION_ENV` | Lists `PANEFLOW_JIRA_API_TOKEN`, so a token in PaneFlow's own environment is stripped from every pane, agent and child env (host and app spawns, the spawn-env retain, `is_forbidden_child_env_key`); the app still reads it at startup |
+| `src-app/src/launch.rs` | `desktop_logger` (new), `REQUEST_BYTE_DUMP_TARGETS` (new), `run`; `mod tests`: `no_log_filter_turns_on_the_request_byte_dump` | Builds the desktop logger from `RUST_LOG` or the default, then caps `ureq_proto` and `ureq_proto::util` at Debug, never raising them, so no filter turns on ureq-proto's trace-level dump of request bytes, which carries the Jira `Authorization` header |
 
 ### Claude permissions
 
