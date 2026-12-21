@@ -384,6 +384,7 @@ struct PaneFlowApp {
     telemetry_enabled_last: Option<bool>,
     pub(crate) diff_dock: DiffDockState,
     pub(crate) sidebar_order_cache: std::cell::RefCell<crate::app::sidebar::SidebarOrderCache>,
+    fork_links: crate::app::fork_links::ForkLinks,
 }
 
 fn main() {

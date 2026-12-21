@@ -75,6 +75,11 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/terminal/view/conversation.rs` | `conversation_host_attached` | The `AwaitingHost` guard calls `fork_resume::rearms_on_reattach`. A kept session whose conversation is on the waiting list, that is not a duplicate and whose `detected_agent` is unset, settles and resumes instead of being assumed to run. With `detected_agent` set, confirmed or restored from the saved layout, the agent is assumed to run as upstream assumes: the restore is cleared and the conversation leaves the waiting list. When a kept session assumed to run has a status carried for its conversation, `rearms_on_reattach` queues the surface for `fork_adopt_kept`; it never types and never re-arms |
 | `src-app/src/terminal/view/conversation.rs` | `drop_conversation_restore` | New, `pub(crate)`: clears a pending restore the way `conversation_host_attached` does for a surviving session, so `fork_hold_conversation` never types into a pane whose own agent runs |
 | `src-app/src/terminal/view/conversation.rs` | `mod tests`: `fork_waiting_on`, `a_reattached_pane_whose_conversation_waits_still_resumes`, `a_disabled_restore_never_rearms_on_reattach`, `a_reattached_duplicate_of_a_waiting_conversation_never_rearms`, `a_reattached_pane_that_restores_its_agent_never_rearms_and_leaves_the_list` | Fork tests |
+| `src-app/src/app/mod.rs` | module list (third change) | Declares `fork_links` |
+| `src-app/src/main.rs` | `PaneFlowApp`, field `fork_links` | Holds the per-conversation links store |
+| `src-app/src/app/bootstrap.rs` | `PaneFlowApp::new`, the struct literal | Loads `<home>/fork/links.json` into `fork_links`, the fork's only read of it |
+| `src-app/src/app/bootstrap.rs` | `PaneFlowApp::new`, after `fork_prune_waiting` | Calls `fork_links_seed`, which records each pane's conversation and drops links of conversations no pane records or waits for |
+| `src-app/src/app/event_handlers/mod.rs` | `handle_terminal_event`, the `AgentSessionChanged` arm (second change) | Calls `fork_links_note_terminal` after `fork_agent_session_changed`: lands a held launch link on the pane's conversation and carries links over when a pane starts a new conversation |
 
 ## Dev build
 

@@ -24,7 +24,7 @@ const CARRIED_VERSION: u32 = 1;
 pub(crate) const FORK_WAITING_KEY_BAND: u32 = 0x4000_0000;
 
 #[derive(Default)]
-struct WriteOrder {
+pub(crate) struct WriteOrder {
     issued: AtomicU64,
     writing: Mutex<()>,
 }
@@ -37,7 +37,7 @@ pub(crate) struct FileSnapshot {
 }
 
 impl FileSnapshot {
-    fn issue(path: PathBuf, text: String, order: &Arc<WriteOrder>) -> Self {
+    pub(crate) fn issue(path: PathBuf, text: String, order: &Arc<WriteOrder>) -> Self {
         Self {
             path,
             text,
@@ -118,6 +118,10 @@ impl ForkResume {
             waiting: waiting.to_vec(),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn waiting_ids(&self) -> impl Iterator<Item = &str> {
+        self.waiting.iter().map(|waiting| waiting.id.as_str())
     }
 
     pub(crate) fn is_waiting(&self, recorded: &AgentSessionRef) -> bool {
@@ -582,7 +586,7 @@ pub(crate) fn carried_path_in(home: &Path) -> PathBuf {
     home.join("fork").join("carried.json")
 }
 
-fn read_fork_file(path: &Path) -> Option<String> {
+pub(crate) fn read_fork_file(path: &Path) -> Option<String> {
     match paneflow_home::read_regular_string_capped(path, FORK_FILE_CAP) {
         Ok(text) => Some(text),
         Err(error) => {

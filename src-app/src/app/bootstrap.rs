@@ -526,6 +526,9 @@ impl PaneFlowApp {
                 restoring: std::collections::HashMap::new(),
             },
             sidebar_order_cache: std::cell::RefCell::new(Default::default()),
+            fork_links: crate::app::fork_links::ForkLinks::load(
+                paneflow_home::paneflow_home().as_deref(),
+            ),
         };
 
         if session_restored {
@@ -536,6 +539,7 @@ impl PaneFlowApp {
             app.track_resume_batch(restored_terminals, cx);
             app.plan_conversation_restore(cx);
             app.fork_prune_waiting(cx);
+            app.fork_links_seed(cx);
         }
 
         app.restore_dock_sessions(cx);

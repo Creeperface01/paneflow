@@ -680,6 +680,7 @@ impl PaneFlowApp {
             terminal::TerminalEvent::AgentSessionChanged => {
                 self.save_session(cx);
                 self.fork_agent_session_changed(&terminal, cx);
+                self.fork_links_note_terminal(&terminal, cx);
             }
             terminal::TerminalEvent::AgentDeclared => {
                 cx.notify();
