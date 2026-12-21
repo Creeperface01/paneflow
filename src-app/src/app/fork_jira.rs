@@ -1,0 +1,746 @@
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{App, AppContext as _, Context, Entity};
+use paneflow_fork::JiraKey;
+use paneflow_fork::jira::{
+    self, DEFAULT_FIRST_MESSAGE, DEFAULT_JQL, JiraCache, JiraIssue, JiraSettings, TOKEN_ENV,
+    jira_cache_path_in, jira_settings_path_in, normalize_email, normalize_site,
+};
+
+use crate::PaneFlowApp;
+use crate::app::fork_resume::{FileSnapshot, WriteOrder, read_fork_file};
+use crate::widgets::text_input::TextInput;
+
+const JIRA_TIMEOUT: Duration = Duration::from_secs(15);
+const JIRA_FIELDS: &str = "summary,status,priority";
+const SEARCH_MAX_RESULTS: &str = "50";
+
+pub(crate) const SITE_PLACEHOLDER: &str = "https://your-site.atlassian.net";
+pub(crate) const INVALID_SITE: &str = "Enter an https:// Jira site.";
+pub(crate) const INVALID_EMAIL: &str = "Enter the email of your Atlassian account.";
+pub(crate) const TOKEN_NOT_SAVED: &str = "Couldn't save the token in the system keychain.";
+pub(crate) const TOKEN_NOT_REMOVED: &str = "Couldn't remove the token from the system keychain.";
+
+#[derive(Clone)]
+pub(crate) struct Secret(String);
+
+impl Secret {
+    fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(..)")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct JiraConn {
+    pub site: String,
+    pub email: String,
+    token: Secret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JiraError {
+    Unauthorized,
+    Status(u16),
+    Network(String),
+    Parse,
+}
+
+impl fmt::Display for JiraError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JiraError::Unauthorized => {
+                f.write_str("Jira refused the API token. Replace it in Settings > Jira.")
+            }
+            JiraError::Status(code) => write!(f, "Jira answered HTTP {code}."),
+            JiraError::Network(kind) => write!(f, "Couldn't reach Jira: {kind}."),
+            JiraError::Parse => f.write_str("Jira sent an answer PaneFlow couldn't read."),
+        }
+    }
+}
+
+pub(crate) fn jira_search(
+    base: &str,
+    conn: &JiraConn,
+    jql: &str,
+) -> Result<Vec<JiraIssue>, JiraError> {
+    let url = format!("{base}/rest/api/3/search/jql");
+    let response = jira_get(&url, conn)
+        .query("jql", jql)
+        .query("fields", JIRA_FIELDS)
+        .query("maxResults", SEARCH_MAX_RESULTS)
+        .call();
+    let body = read_body(response)?;
+    if !body.get("issues").is_some_and(serde_json::Value::is_array) {
+        return Err(JiraError::Parse);
+    }
+    Ok(jira::parse_search(&body))
+}
+
+#[allow(dead_code, reason = "the tab chips read linked issues from Task 7")]
+pub(crate) fn jira_issue(
+    base: &str,
+    conn: &JiraConn,
+    key: &JiraKey,
+) -> Result<Option<JiraIssue>, JiraError> {
+    let url = format!("{base}/rest/api/3/issue/{}", key.as_str());
+    let response = jira_get(&url, conn).query("fields", JIRA_FIELDS).call();
+    match read_body(response) {
+        Ok(body) => jira::parse_issue(&body).map(Some).ok_or(JiraError::Parse),
+        Err(JiraError::Status(404)) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn jira_get(url: &str, conn: &JiraConn) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    ureq::get(url)
+        .config()
+        .timeout_global(Some(JIRA_TIMEOUT))
+        .max_redirects(0)
+        .build()
+        .header(
+            "Authorization",
+            &jira::basic_auth(&conn.email, conn.token.expose()),
+        )
+        .header("Accept", "application/json")
+        .header(
+            "User-Agent",
+            &format!("paneflow-fork/{}", env!("CARGO_PKG_VERSION")),
+        )
+}
+
+fn read_body(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<serde_json::Value, JiraError> {
+    let mut response = response.map_err(request_error)?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(JiraError::Status(status.as_u16()));
+    }
+    response
+        .body_mut()
+        .read_json::<serde_json::Value>()
+        .map_err(|_| JiraError::Parse)
+}
+
+fn request_error(error: ureq::Error) -> JiraError {
+    let kind = match error {
+        ureq::Error::StatusCode(401 | 403) => return JiraError::Unauthorized,
+        ureq::Error::StatusCode(code) => return JiraError::Status(code),
+        ureq::Error::Timeout(_) => "the request timed out".to_string(),
+        ureq::Error::HostNotFound => "the host was not found".to_string(),
+        ureq::Error::ConnectionFailed => "the connection failed".to_string(),
+        ureq::Error::Io(io) => io.kind().to_string(),
+        ureq::Error::Tls(_) => "the secure connection failed".to_string(),
+        _ => "the request failed".to_string(),
+    };
+    JiraError::Network(kind)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TokenSource {
+    None,
+    Keychain,
+    Env,
+}
+
+pub(crate) struct ForkJira {
+    pub(crate) settings: JiraSettings,
+    settings_path: Option<PathBuf>,
+    settings_order: Arc<WriteOrder>,
+    #[allow(
+        dead_code,
+        reason = "the Jira rail saves its issue list here from Task 9"
+    )]
+    pub(crate) cache_path: Option<PathBuf>,
+    pub(crate) conn: Option<JiraConn>,
+    pub(crate) token_source: TokenSource,
+    env_token: Option<Secret>,
+    token_epoch: u64,
+    #[allow(
+        dead_code,
+        reason = "the tab chips and the Jira rail read it from Task 7"
+    )]
+    pub(crate) cache: JiraCache,
+    #[allow(dead_code, reason = "the Jira rail shows it from Task 9")]
+    pub(crate) last_error: Option<String>,
+    pub(crate) site_input: Entity<TextInput>,
+    pub(crate) email_input: Entity<TextInput>,
+    pub(crate) token_input: Entity<TextInput>,
+    pub(crate) jql_input: Entity<TextInput>,
+    pub(crate) first_message_input: Entity<TextInput>,
+    pub(crate) settings_notice: Option<String>,
+    pub(crate) notice_is_error: bool,
+    pub(crate) replacing_token: bool,
+    pub(crate) testing: bool,
+}
+
+impl ForkJira {
+    pub(crate) fn load(home: Option<&Path>, cx: &mut Context<PaneFlowApp>) -> Self {
+        let settings_path = home.map(jira_settings_path_in);
+        let cache_path = home.map(jira_cache_path_in);
+        let settings = settings_path
+            .as_deref()
+            .and_then(read_fork_file)
+            .map(|text| JiraSettings::decode(&text))
+            .unwrap_or_default();
+        let cache = cache_path
+            .as_deref()
+            .and_then(read_fork_file)
+            .map(|text| JiraCache::decode(&text))
+            .unwrap_or_default();
+        let site_input = field(&settings.site, SITE_PLACEHOLDER, "Jira site", cx);
+        let email_input = field(&settings.email, "name@company.com", "Jira email", cx);
+        let token_input = field("", "Paste the API token", "Jira API token", cx);
+        let jql_input = field(&settings.jql, DEFAULT_JQL, "Jira issue filter", cx);
+        let first_message_input = field(
+            &settings.first_message,
+            DEFAULT_FIRST_MESSAGE,
+            "First message",
+            cx,
+        );
+        let mut jira = Self {
+            settings,
+            settings_path,
+            settings_order: Arc::default(),
+            cache_path,
+            conn: None,
+            token_source: TokenSource::None,
+            env_token: env_token(),
+            token_epoch: 0,
+            cache,
+            last_error: None,
+            site_input,
+            email_input,
+            token_input,
+            jql_input,
+            first_message_input,
+            settings_notice: None,
+            notice_is_error: false,
+            replacing_token: false,
+            testing: false,
+        };
+        jira.begin_token_read(cx);
+        jira
+    }
+
+    fn begin_token_read(&mut self, cx: &mut Context<PaneFlowApp>) {
+        self.token_epoch += 1;
+        if let Some(token) = self.env_token.clone() {
+            self.connect(Some(token), TokenSource::Env);
+            return;
+        }
+        self.connect(None, TokenSource::None);
+        let Some(site) = self.settings.valid_site() else {
+            return;
+        };
+        let epoch = self.token_epoch;
+        let read = cx.read_credentials(site);
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.fork_jira.token_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(found) => app.fork_jira.adopt_stored(found),
+                    Err(error) => log::warn!("paneflow-fork: cannot read the Jira token: {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn adopt_stored(&mut self, found: Option<(String, Vec<u8>)>) {
+        let token =
+            found.and_then(|(account, bytes)| stored_token(&account, bytes, &self.settings.email));
+        self.connect(token, TokenSource::Keychain);
+    }
+
+    fn connect(&mut self, token: Option<Secret>, source: TokenSource) {
+        self.token_source = if token.is_some() {
+            source
+        } else {
+            TokenSource::None
+        };
+        self.conn = token
+            .filter(|_| self.settings.is_connected_shape())
+            .map(|token| JiraConn {
+                site: self.settings.site.clone(),
+                email: self.settings.email.clone(),
+                token,
+            });
+    }
+
+    fn set_notice(&mut self, text: impl Into<String>, is_error: bool) {
+        self.settings_notice = Some(text.into());
+        self.notice_is_error = is_error;
+    }
+
+    fn clear_notice(&mut self) {
+        self.settings_notice = None;
+        self.notice_is_error = false;
+    }
+
+    fn settings_snapshot(&self) -> Option<FileSnapshot> {
+        let path = self.settings_path.clone()?;
+        Some(FileSnapshot::issue(
+            path,
+            self.settings.encode(),
+            &self.settings_order,
+        ))
+    }
+
+    fn typed_settings(&self, cx: &App) -> Result<JiraSettings, &'static str> {
+        settings_from_inputs(
+            &self.site_input.read(cx).value(),
+            &self.email_input.read(cx).value(),
+            &self.jql_input.read(cx).value(),
+            &self.first_message_input.read(cx).value(),
+        )
+    }
+
+    fn show_settings(&self, cx: &mut Context<PaneFlowApp>) {
+        for (input, value) in [
+            (&self.site_input, &self.settings.site),
+            (&self.email_input, &self.settings.email),
+            (&self.jql_input, &self.settings.jql),
+            (&self.first_message_input, &self.settings.first_message),
+        ] {
+            if input.read(cx).value() != *value {
+                let value = value.clone();
+                input.update(cx, |input, cx| input.set_value(value, cx));
+            }
+        }
+    }
+}
+
+fn field(
+    initial: &str,
+    placeholder: &'static str,
+    name: &'static str,
+    cx: &mut Context<PaneFlowApp>,
+) -> Entity<TextInput> {
+    let initial = initial.to_string();
+    cx.new(|cx| TextInput::new(initial, placeholder, cx).with_accessible_name(name))
+}
+
+fn env_token() -> Option<Secret> {
+    let value = std::env::var(TOKEN_ENV).ok()?;
+    let token = value.trim();
+    (!token.is_empty()).then(|| Secret(token.to_string()))
+}
+
+fn stored_token(account: &str, bytes: Vec<u8>, email: &str) -> Option<Secret> {
+    if !account.eq_ignore_ascii_case(email) {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| Secret(token.to_string()))
+}
+
+fn settings_from_inputs(
+    site: &str,
+    email: &str,
+    jql: &str,
+    first_message: &str,
+) -> Result<JiraSettings, &'static str> {
+    let site = normalize_site(site).ok_or(INVALID_SITE)?;
+    let email = normalize_email(email).ok_or(INVALID_EMAIL)?;
+    let or_default = |typed: &str, default: &str| {
+        let typed = typed.trim();
+        if typed.is_empty() { default } else { typed }.to_string()
+    };
+    Ok(JiraSettings {
+        site,
+        email,
+        jql: or_default(jql, DEFAULT_JQL),
+        first_message: or_default(first_message, DEFAULT_FIRST_MESSAGE),
+    })
+}
+
+impl PaneFlowApp {
+    pub(crate) fn fork_jira_connected(&self) -> bool {
+        self.fork_jira.conn.is_some()
+    }
+
+    #[allow(dead_code, reason = "the tab chips open issues from Task 6")]
+    pub(crate) fn fork_jira_browse_url(&self, key: &JiraKey) -> Option<String> {
+        self.fork_jira
+            .settings
+            .valid_site()
+            .map(|site| jira::browse_url(site, key))
+    }
+
+    pub(crate) fn fork_jira_save_settings(&mut self, cx: &mut Context<Self>) {
+        self.fork_jira.clear_notice();
+        if self.fork_jira_commit_inputs(cx) == Some(true) {
+            self.fork_jira.begin_token_read(cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn fork_jira_save_token(&mut self, cx: &mut Context<Self>) {
+        if self.fork_jira.token_source == TokenSource::Env {
+            return;
+        }
+        let typed = self.fork_jira.token_input.read(cx).value();
+        let token = typed.trim();
+        if token.is_empty() {
+            return;
+        }
+        let token = Secret(token.to_string());
+        self.fork_jira.clear_notice();
+        let Some(account_changed) = self.fork_jira_commit_inputs(cx) else {
+            cx.notify();
+            return;
+        };
+        self.fork_jira.token_epoch += 1;
+        if account_changed {
+            self.fork_jira.connect(None, TokenSource::None);
+        }
+        let epoch = self.fork_jira.token_epoch;
+        let write = cx.write_credentials(
+            &self.fork_jira.settings.site,
+            &self.fork_jira.settings.email,
+            token.expose().as_bytes(),
+        );
+        cx.spawn(async move |this, cx| {
+            let result = write.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => {
+                        app.fork_jira
+                            .token_input
+                            .update(cx, |input, cx| input.clear(cx));
+                        app.fork_jira.replacing_token = false;
+                        if app.fork_jira.token_epoch == epoch {
+                            app.fork_jira.connect(Some(token), TokenSource::Keychain);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("paneflow-fork: cannot save the Jira token: {error}");
+                        app.fork_jira.set_notice(TOKEN_NOT_SAVED, true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn fork_jira_replace_token(&mut self, cx: &mut Context<Self>) {
+        self.fork_jira.replacing_token = true;
+        cx.notify();
+    }
+
+    pub(crate) fn fork_jira_keep_token(&mut self, cx: &mut Context<Self>) {
+        self.fork_jira.replacing_token = false;
+        self.fork_jira
+            .token_input
+            .update(cx, |input, cx| input.clear(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn fork_jira_remove_token(&mut self, cx: &mut Context<Self>) {
+        if self.fork_jira.token_source != TokenSource::Keychain {
+            return;
+        }
+        self.fork_jira.clear_notice();
+        self.fork_jira.token_epoch += 1;
+        let epoch = self.fork_jira.token_epoch;
+        let delete = cx.delete_credentials(&self.fork_jira.settings.site);
+        cx.spawn(async move |this, cx| {
+            let result = delete.await;
+            let _ = this.update(cx, |app, cx| {
+                match result {
+                    Ok(()) => {
+                        app.fork_jira.replacing_token = false;
+                        if app.fork_jira.token_epoch == epoch {
+                            app.fork_jira.connect(None, TokenSource::None);
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("paneflow-fork: cannot remove the Jira token: {error}");
+                        app.fork_jira.set_notice(TOKEN_NOT_REMOVED, true);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn fork_jira_test_connection(&mut self, cx: &mut Context<Self>) {
+        if self.fork_jira.testing {
+            return;
+        }
+        let Some(conn) = self.fork_jira.conn.clone() else {
+            return;
+        };
+        let jql = self.fork_jira.settings.jql.clone();
+        self.fork_jira.testing = true;
+        self.fork_jira.clear_notice();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || jira_search(&conn.site, &conn, &jql)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.fork_jira.testing = false;
+                match result {
+                    Ok(issues) => app
+                        .fork_jira
+                        .set_notice(format!("Connected: {} issues match.", issues.len()), false),
+                    Err(error) => app.fork_jira.set_notice(error.to_string(), true),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn fork_jira_commit_inputs(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let settings = match self.fork_jira.typed_settings(cx) {
+            Ok(settings) => settings,
+            Err(problem) => {
+                self.fork_jira.set_notice(problem, true);
+                return None;
+            }
+        };
+        let account_changed = settings.site != self.fork_jira.settings.site
+            || settings.email != self.fork_jira.settings.email;
+        if settings != self.fork_jira.settings {
+            self.fork_jira.settings = settings;
+            self.fork_jira_persist_settings(cx);
+        }
+        self.fork_jira.show_settings(cx);
+        Some(account_changed)
+    }
+
+    fn fork_jira_persist_settings(&self, cx: &mut Context<Self>) {
+        let Some(snapshot) = self.fork_jira.settings_snapshot() else {
+            return;
+        };
+        cx.background_spawn(smol::unblock(move || {
+            if let Err(error) = snapshot.write() {
+                log::warn!("paneflow-fork: cannot write the Jira settings: {error}");
+            }
+        }))
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc::{Receiver, channel};
+
+    const TOKEN: &str = "tok-SECRET-41f2";
+
+    struct Seen {
+        line: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    fn serve_once(status: &'static str, body: String) -> (String, Receiver<Seen>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("addr"));
+        let (sent, seen) = channel();
+        std::thread::spawn(move || {
+            let Ok((stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                return;
+            }
+            let mut headers = Vec::new();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.trim_end().split_once(':') {
+                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+                }
+            }
+            let mut stream = stream;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            let _ = sent.send(Seen {
+                line: line.trim_end().to_string(),
+                headers,
+            });
+        });
+        (base, seen)
+    }
+
+    fn conn(site: &str) -> JiraConn {
+        JiraConn {
+            site: site.to_string(),
+            email: "a@b.c".to_string(),
+            token: Secret(TOKEN.to_string()),
+        }
+    }
+
+    fn seen(rx: &Receiver<Seen>) -> Seen {
+        rx.recv_timeout(Duration::from_secs(30)).expect("request")
+    }
+
+    #[test]
+    fn invalid_jira_settings_save_nothing_and_blanks_take_the_defaults() {
+        assert_eq!(
+            settings_from_inputs("http://x.atlassian.net", "a@b.c", "", ""),
+            Err(INVALID_SITE)
+        );
+        assert_eq!(
+            settings_from_inputs("https://x.atlassian.net", "nobody", "", ""),
+            Err(INVALID_EMAIL)
+        );
+        let saved = settings_from_inputs(
+            " https://X.atlassian.net/jira/your-work ",
+            " a@b.c ",
+            "  ",
+            "",
+        )
+        .expect("valid");
+        assert_eq!(saved.site, "https://x.atlassian.net");
+        assert_eq!(saved.email, "a@b.c");
+        assert_eq!(saved.jql, DEFAULT_JQL);
+        assert_eq!(saved.first_message, DEFAULT_FIRST_MESSAGE);
+        assert!(saved.is_connected_shape());
+        let custom = settings_from_inputs(
+            "https://x.atlassian.net",
+            "a@b.c",
+            " project = X ",
+            "Go {key}",
+        )
+        .expect("valid");
+        assert_eq!(custom.jql, "project = X");
+        assert_eq!(custom.first_message, "Go {key}");
+    }
+
+    #[test]
+    fn a_stored_jira_token_is_used_only_with_its_account() {
+        let found = stored_token("A@B.c", b" tok \n".to_vec(), "a@b.c").expect("token");
+        assert_eq!(found.expose(), "tok");
+        assert_eq!(format!("{found:?}"), "Secret(..)");
+        assert!(stored_token("other@b.c", b"tok".to_vec(), "a@b.c").is_none());
+        assert!(stored_token("a@b.c", b"   ".to_vec(), "a@b.c").is_none());
+        assert!(stored_token("a@b.c", vec![0xff, 0xfe], "a@b.c").is_none());
+    }
+
+    #[test]
+    fn the_search_sends_basic_auth_and_the_jql() {
+        let body = serde_json::json!({
+            "issues": [
+                {"key": "CXMDEV-1702", "fields": {
+                    "summary": "Fix the deploy",
+                    "status": {"name": "In Progress", "statusCategory": {"key": "indeterminate"}},
+                    "priority": {"name": "High"}
+                }}
+            ],
+            "isLast": true
+        })
+        .to_string();
+        let (base, rx) = serve_once("200 OK", body);
+        let issues = jira_search(&base, &conn(&base), "project = CXMDEV").expect("search");
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].key.as_str(), "CXMDEV-1702");
+        let request = seen(&rx);
+        assert_eq!(
+            request.line,
+            "GET /rest/api/3/search/jql?jql=project%20%3D%20CXMDEV&fields=summary%2Cstatus%2Cpriority&maxResults=50 HTTP/1.1"
+        );
+        assert_eq!(
+            request.header("authorization"),
+            Some(jira::basic_auth("a@b.c", TOKEN).as_str())
+        );
+        assert_eq!(request.header("accept"), Some("application/json"));
+        assert_eq!(
+            request.header("user-agent"),
+            Some(format!("paneflow-fork/{}", env!("CARGO_PKG_VERSION")).as_str())
+        );
+    }
+
+    #[test]
+    fn a_401_is_unauthorized_and_never_echoes_the_token() {
+        for status in ["401 Unauthorized", "403 Forbidden"] {
+            let echo = format!(r#"{{"errorMessages":["bad token {TOKEN}"]}}"#);
+            let (base, rx) = serve_once(status, echo);
+            let connection = conn(&base);
+            let error = jira_search(&base, &connection, DEFAULT_JQL).expect_err("refused");
+            seen(&rx);
+            assert_eq!(error, JiraError::Unauthorized, "{status}");
+            for shown in [
+                error.to_string(),
+                format!("{error:?}"),
+                format!("{connection:?}"),
+            ] {
+                assert!(!shown.contains(TOKEN), "{shown}");
+            }
+            assert!(format!("{connection:?}").contains("Secret(..)"));
+        }
+        let (base, rx) = serve_once("500 Internal Server Error", String::new());
+        let error = jira_search(&base, &conn(&base), DEFAULT_JQL).expect_err("500");
+        seen(&rx);
+        assert_eq!(error.to_string(), "Jira answered HTTP 500.");
+        let closed = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", closed.local_addr().expect("addr"));
+        drop(closed);
+        let error = jira_search(&base, &conn(&base), DEFAULT_JQL).expect_err("closed");
+        assert!(matches!(error, JiraError::Network(_)), "{error:?}");
+        assert!(!error.to_string().contains(TOKEN));
+    }
+
+    #[test]
+    fn a_missing_issue_is_none() {
+        let (base, rx) = serve_once("404 Not Found", r#"{"errorMessages":[]}"#.to_string());
+        let key = JiraKey::parse("CXMDEV-9").expect("key");
+        assert_eq!(jira_issue(&base, &conn(&base), &key), Ok(None));
+        assert_eq!(
+            seen(&rx).line,
+            "GET /rest/api/3/issue/CXMDEV-9?fields=summary%2Cstatus%2Cpriority HTTP/1.1"
+        );
+        let body = serde_json::json!({"key": "CXMDEV-9", "fields": {
+            "summary": "Nine",
+            "status": {"name": "Done", "statusCategory": {"key": "done"}}
+        }})
+        .to_string();
+        let (base, rx) = serve_once("200 OK", body);
+        let found = jira_issue(&base, &conn(&base), &key).expect("issue");
+        seen(&rx);
+        assert_eq!(found.map(|issue| issue.summary).as_deref(), Some("Nine"));
+        let (base, rx) = serve_once("200 OK", "not json".to_string());
+        assert_eq!(jira_issue(&base, &conn(&base), &key), Err(JiraError::Parse));
+        seen(&rx);
+    }
+}

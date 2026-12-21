@@ -1656,7 +1656,7 @@ pub(crate) fn collect_env(rows: &[(String, String)]) -> Result<BTreeMap<String, 
     Ok(env)
 }
 
-fn editor_row(
+pub(crate) fn editor_row(
     title: &'static str,
     description: &'static str,
     control: impl IntoElement,

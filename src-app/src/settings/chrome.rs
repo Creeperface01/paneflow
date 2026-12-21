@@ -180,6 +180,12 @@ const NAV_GROUPS: &[NavGroup] = &[
                     "plugins",
                 ],
             },
+            NavItem {
+                section: SettingsSection::ForkJira,
+                label: "Jira",
+                icon: "icons/settings/tick-02.svg",
+                keywords: &["jira", "atlassian", "issue", "issues", "jql", "token"],
+            },
         ],
     },
 ];
@@ -218,6 +224,7 @@ pub(crate) fn section_title(section: SettingsSection) -> &'static str {
         SettingsSection::Workspaces => "Workspaces",
         SettingsSection::Spaces => "Spaces",
         SettingsSection::Worktrees => "Worktrees",
+        SettingsSection::ForkJira => "Jira",
     }
 }
 
@@ -487,6 +494,7 @@ impl PaneFlowApp {
             SettingsSection::Workspaces => self.render_workspaces_content(cx).into_any_element(),
             SettingsSection::Spaces => self.render_spaces_content(cx).into_any_element(),
             SettingsSection::Worktrees => self.render_worktrees_content(cx).into_any_element(),
+            SettingsSection::ForkJira => self.render_fork_jira_content(cx),
             SettingsSection::Shortcuts => gpui::Empty.into_any_element(),
         };
         search::end_frame();

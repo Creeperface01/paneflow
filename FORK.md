@@ -86,6 +86,14 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `crates/paneflow-mcp/src/bridge.rs` | `Bridge::fork_link` (new) | Sends `fork.link` to the app with the calling session |
 | `crates/paneflow-mcp/src/mcp.rs` | `INSTRUCTIONS` | One sentence naming the two link tools |
 | `crates/paneflow-mcp-install/src/integrations.rs` | `EMBEDDED_SKILLS`, `install_skills`, `remove_skills`, `skill_path`, `named_skill_record`, `versioned_skill`, `write_named_skill_record`; `mod tests`: `the_links_skill_is_installed_next_to_the_conductor_skill` | Installs and removes every embedded skill, the conductor skill and `paneflow-links`, each with its own version line and record; the conductor-named helpers stay for the tests |
+| `src-app/src/app/mod.rs` | module list (fourth change) | Declares `fork_jira` |
+| `src-app/src/main.rs` | `PaneFlowApp`, field `fork_jira` | Holds the Jira settings, connection, cache and the Settings > Jira inputs |
+| `src-app/src/app/bootstrap.rs` | `PaneFlowApp::new`, the struct literal (second change) | Loads `<home>/fork/jira.json` and `<home>/fork/jira-cache.json` into `fork_jira`, the fork's only reads of them, creates its inputs, and starts the keychain read of the Jira token when the saved site is valid and `PANEFLOW_JIRA_API_TOKEN` is unset |
+| `src-app/src/app/window.rs` | `SettingsSection`, variant `ForkJira` | The Settings > Jira section |
+| `src-app/src/settings/chrome.rs` | `NAV_GROUPS` ("Integrations"), `section_title`, the body `match` of the settings page | Lists Jira in the Integrations group and draws it with `render_fork_jira_content` |
+| `src-app/src/settings/search.rs` | `section_copies`, `section_headers`; `mod tests`: `every_section_matches_the_empty_query` | Settings search finds the Jira rows; the test lists the new section |
+| `src-app/src/settings/tabs/mod.rs` | module list | Declares `fork_jira` |
+| `src-app/src/settings/tabs/agents.rs` | `editor_row` | `pub(crate)`, so the Jira section uses the agent-profile editor's rows |
 
 ### Claude permissions
 

@@ -1,5 +1,6 @@
 pub mod agents;
 pub mod appearance;
+pub mod fork_jira;
 pub mod general;
 pub mod mcp;
 pub mod shortcuts;

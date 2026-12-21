@@ -1,5 +1,6 @@
 mod declaration;
 mod dot;
+pub mod jira;
 mod last_dots;
 mod links;
 mod state_files;

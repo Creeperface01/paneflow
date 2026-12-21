@@ -350,6 +350,7 @@ fn section_copies(section: SettingsSection) -> &'static [&'static SettingCopy] {
         SettingsSection::McpServers => MCP_COPIES,
         SettingsSection::Agents => AGENTS_COPIES,
         SettingsSection::Usage => USAGE_COPIES,
+        SettingsSection::ForkJira => crate::settings::tabs::fork_jira::JIRA_COPIES,
         SettingsSection::Workspaces | SettingsSection::Spaces | SettingsSection::Shortcuts => &[],
     }
 }
@@ -365,6 +366,7 @@ fn section_headers(section: SettingsSection) -> &'static [&'static str] {
         SettingsSection::Workspaces => WORKSPACES_HEADERS,
         SettingsSection::Spaces => SPACES_HEADERS,
         SettingsSection::Worktrees => WORKTREES_HEADERS,
+        SettingsSection::ForkJira => crate::settings::tabs::fork_jira::JIRA_HEADERS,
         SettingsSection::Shortcuts => &[],
     }
 }
@@ -672,6 +674,7 @@ mod tests {
             SettingsSection::Workspaces,
             SettingsSection::Spaces,
             SettingsSection::Worktrees,
+            SettingsSection::ForkJira,
         ] {
             assert!(section_matches(section, ""), "{section:?}");
         }

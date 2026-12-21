@@ -25,6 +25,7 @@ pub mod files_sidebar;
 pub mod files_tree;
 pub mod fleet_search;
 pub(crate) mod fork_claude_tab;
+pub(crate) mod fork_jira;
 pub(crate) mod fork_links;
 pub(crate) mod fork_resume;
 pub(crate) mod host_agents;

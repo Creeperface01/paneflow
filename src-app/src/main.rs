@@ -385,6 +385,7 @@ struct PaneFlowApp {
     pub(crate) diff_dock: DiffDockState,
     pub(crate) sidebar_order_cache: std::cell::RefCell<crate::app::sidebar::SidebarOrderCache>,
     fork_links: crate::app::fork_links::ForkLinks,
+    fork_jira: crate::app::fork_jira::ForkJira,
 }
 
 fn main() {

@@ -529,6 +529,10 @@ impl PaneFlowApp {
             fork_links: crate::app::fork_links::ForkLinks::load(
                 paneflow_home::paneflow_home().as_deref(),
             ),
+            fork_jira: crate::app::fork_jira::ForkJira::load(
+                paneflow_home::paneflow_home().as_deref(),
+                cx,
+            ),
         };
 
         if session_restored {

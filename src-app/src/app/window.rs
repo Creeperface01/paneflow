@@ -12,6 +12,7 @@ pub(crate) enum SettingsSection {
     Workspaces,
     Spaces,
     Worktrees,
+    ForkJira,
 }
 
 impl SettingsSection {
