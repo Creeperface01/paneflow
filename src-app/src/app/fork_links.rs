@@ -114,6 +114,10 @@ impl ForkLinks {
         self.following.remove(conversation).unwrap_or(false)
     }
 
+    pub(crate) fn following_conversations(&self) -> impl Iterator<Item = &str> {
+        self.following.keys().map(String::as_str)
+    }
+
     pub(crate) fn is_following(&self, conversation: &str) -> bool {
         self.following.contains_key(conversation)
     }

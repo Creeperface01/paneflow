@@ -48,7 +48,7 @@ pub(crate) struct ForkPrInfo {
     entries: HashMap<String, PrEntry>,
     inflight: HashSet<String>,
     backoff_until: Option<Instant>,
-    list_ok: HashMap<ListKey, Instant>,
+    list_ok: HashMap<ListKey, (Instant, Vec<PrUrl>)>,
     list_failed: HashMap<ListKey, Instant>,
     view_failed: HashMap<String, Instant>,
 }
@@ -63,6 +63,7 @@ fn list_key(checkout: &Path, branch: &str) -> ListKey {
 struct ListGate {
     global: bool,
     skip: HashSet<ListKey>,
+    fresh: HashMap<ListKey, Vec<PrUrl>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ enum GhError {
 #[derive(Debug, PartialEq, Eq)]
 enum ListRead {
     Skipped,
+    Recent(Vec<PrUrl>),
     Listed(Vec<PrInfo>),
     Failed,
 }
@@ -111,30 +113,30 @@ impl ForkPrInfo {
     }
 
     fn list_gate(&self, now: Instant) -> ListGate {
-        let skip = self
-            .list_ok
-            .iter()
-            .filter(|(_, at)| Self::within(Some(at), now, PR_INFO_TTL))
-            .chain(
-                self.list_failed
-                    .iter()
-                    .filter(|(_, at)| Self::within(Some(at), now, GH_BACKOFF)),
-            )
-            .map(|(key, _)| key.clone())
-            .collect();
         ListGate {
             global: self.backing_off(now),
-            skip,
+            skip: self
+                .list_failed
+                .iter()
+                .filter(|(_, at)| Self::within(Some(at), now, GH_BACKOFF))
+                .map(|(key, _)| key.clone())
+                .collect(),
+            fresh: self
+                .list_ok
+                .iter()
+                .filter(|(_, (at, _))| Self::within(Some(at), now, PR_INFO_TTL))
+                .map(|(key, (_, rows))| (key.clone(), rows.clone()))
+                .collect(),
         }
     }
 
-    fn note_list(&mut self, key: ListKey, ok: bool, now: Instant) {
-        if ok {
-            self.list_failed.remove(&key);
-            self.list_ok.insert(key, now);
-        } else {
-            self.list_failed.insert(key, now);
-        }
+    fn note_list_ok(&mut self, key: ListKey, rows: Vec<PrUrl>, now: Instant) {
+        self.list_failed.remove(&key);
+        self.list_ok.insert(key, (now, rows));
+    }
+
+    fn note_list_failed(&mut self, key: ListKey, now: Instant) {
+        self.list_failed.insert(key, now);
     }
 
     fn note_view_failure(&mut self, url: &PrUrl, now: Instant) {
@@ -144,7 +146,7 @@ impl ForkPrInfo {
 
     fn prune(&mut self, now: Instant) {
         self.list_ok
-            .retain(|_, at| Self::within(Some(at), now, PR_INFO_TTL));
+            .retain(|_, (at, _)| Self::within(Some(at), now, PR_INFO_TTL));
         self.list_failed
             .retain(|_, at| Self::within(Some(at), now, GH_BACKOFF));
         self.view_failed
@@ -338,6 +340,11 @@ fn read_follow(
     let mut spawn_failed = false;
     let list = match &folder {
         FolderBranch::Branch { checkout, branch }
+            if gate.fresh.contains_key(&list_key(checkout, branch)) =>
+        {
+            ListRead::Recent(gate.fresh[&list_key(checkout, branch)].clone())
+        }
+        FolderBranch::Branch { checkout, branch }
             if !gate.global && !gate.skip.contains(&list_key(checkout, branch)) =>
         {
             match branch_pull_requests(checkout, branch, space_env) {
@@ -383,6 +390,9 @@ fn branch_values(
             out.values
                 .extend(rows.iter().map(|info| LinkValue::Pr(info.url.clone())));
         }
+        ListRead::Recent(urls) => {
+            out.values.extend(urls.iter().cloned().map(LinkValue::Pr));
+        }
         ListRead::Skipped | ListRead::Failed => {
             if followed_branch.is_none_or(|held| held == branch) {
                 out.values
@@ -403,6 +413,20 @@ fn branch_values(
         }
     }
     out
+}
+
+fn view_pass_urls(links: &ForkLinks, shown: &[PrUrl]) -> Vec<PrUrl> {
+    let following: HashSet<PrUrl> = links
+        .following_conversations()
+        .filter_map(|id| links.store().get(id))
+        .flat_map(|held| held.branch_pull_requests())
+        .cloned()
+        .collect();
+    shown
+        .iter()
+        .filter(|url| !following.contains(*url))
+        .cloned()
+        .collect()
 }
 
 fn due_follows(links: &ForkLinks, live: &[(String, u64)], now: Instant) -> Vec<(String, u64)> {
@@ -492,7 +516,8 @@ impl PaneFlowApp {
             let key = list_key(checkout, branch);
             match &read.list {
                 ListRead::Listed(rows) => {
-                    self.fork_links.pr_info.note_list(key, true, now);
+                    let urls = rows.iter().map(|info| info.url.clone()).collect();
+                    self.fork_links.pr_info.note_list_ok(key, urls, now);
                     for info in rows {
                         self.fork_links
                             .pr_info
@@ -500,8 +525,8 @@ impl PaneFlowApp {
                     }
                 }
                 ListRead::Failed if read.spawn_failed => self.fork_links.pr_info.start_backoff(now),
-                ListRead::Failed => self.fork_links.pr_info.note_list(key, false, now),
-                ListRead::Skipped => {}
+                ListRead::Failed => self.fork_links.pr_info.note_list_failed(key, now),
+                ListRead::Recent(_) | ListRead::Skipped => {}
             }
         } else {
             self.fork_links.forget_branch(conversation);
@@ -532,7 +557,7 @@ impl PaneFlowApp {
             self.fork_links
                 .await_key(key.as_str(), conversation, surface);
         }
-        if let (Some(branch), ListRead::Listed(_)) = (&branch, &read.list) {
+        if let (Some(branch), ListRead::Listed(_) | ListRead::Recent(_)) = (&branch, &read.list) {
             self.fork_links.set_followed_branch(conversation, branch);
         }
         let values = decided.values;
@@ -589,7 +614,8 @@ impl PaneFlowApp {
         let names: HashSet<String> = shown.iter().map(PrUrl::url).collect();
         self.fork_links.pr_info.retain_shown(&names);
         self.fork_links.pr_info.prune(now);
-        for url in self.fork_links.pr_info.due(&shown, now) {
+        let covered = view_pass_urls(&self.fork_links, &shown);
+        for url in self.fork_links.pr_info.due(&covered, now) {
             let space_env = envs.get(&url.url()).cloned().unwrap_or_default();
             self.fork_fetch_pr_info(url, space_env, cx);
         }
@@ -967,7 +993,7 @@ mod tests {
         let mut cache = ForkPrInfo::default();
         let a = list_key(Path::new("/w/a"), "feature/a");
         let b = list_key(Path::new("/w/a"), "feature/b");
-        cache.note_list(a.clone(), false, start);
+        cache.note_list_failed(a.clone(), start);
         let gate = cache.list_gate(start + Duration::from_secs(599));
         assert!(!gate.global);
         assert!(gate.skip.contains(&a));
@@ -981,22 +1007,18 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_list_is_not_repeated_until_five_minutes_pass() {
+    fn a_fresh_list_is_reused_until_five_minutes_pass() {
         let start = Instant::now();
         let mut cache = ForkPrInfo::default();
         let a = list_key(Path::new("/w/a"), "feature/a");
-        cache.note_list(a.clone(), true, start);
+        cache.note_list_ok(a.clone(), vec![pr_url(1)], start);
+        let gate = cache.list_gate(start + Duration::from_secs(299));
+        assert_eq!(gate.fresh.get(&a), Some(&vec![pr_url(1)]));
         assert!(
             cache
-                .list_gate(start + Duration::from_secs(299))
-                .skip
-                .contains(&a)
-        );
-        assert!(
-            !cache
                 .list_gate(start + Duration::from_secs(300))
-                .skip
-                .contains(&a)
+                .fresh
+                .is_empty()
         );
     }
 
@@ -1017,15 +1039,39 @@ mod tests {
     }
 
     #[test]
-    fn a_list_that_just_ran_marks_its_pull_requests_fresh_for_the_view_pass() {
-        let start = Instant::now();
-        let mut cache = ForkPrInfo::default();
-        cache.store(&pr_url(1), Some(info(1, PrState::Open)), start);
-        assert!(
-            cache
-                .due(&[pr_url(1)], start + Duration::from_secs(10))
-                .is_empty()
+    fn the_view_pass_leaves_out_branch_prs_of_a_conversation_whose_follow_runs() {
+        let mut links = ForkLinks::load(None);
+        links
+            .store_mut()
+            .entry("a")
+            .set_branch(vec![LinkValue::Pr(pr_url(1))]);
+        links
+            .store_mut()
+            .entry("b")
+            .set_branch(vec![LinkValue::Pr(pr_url(2))]);
+        let shown = [pr_url(1), pr_url(2), pr_url(3)];
+        assert_eq!(view_pass_urls(&links, &shown), shown.to_vec());
+        assert!(links.begin_follow("a"));
+        assert_eq!(view_pass_urls(&links, &shown), vec![pr_url(2), pr_url(3)]);
+        links.finish_follow("a");
+        assert_eq!(view_pass_urls(&links, &shown), shown.to_vec());
+    }
+
+    #[test]
+    fn a_recent_list_feeds_a_returning_branch_and_a_new_conversation() {
+        let recent = ListRead::Recent(vec![pr_url(7), pr_url(8)]);
+        let wanted = vec![LinkValue::Pr(pr_url(7)), LinkValue::Pr(pr_url(8))];
+        let back = branch_values(
+            Some("feature/a"),
+            &recent,
+            &held(&[2]),
+            &[],
+            Some("feature/b"),
+            |_| None,
         );
+        assert_eq!(back.values, wanted);
+        let fresh = branch_values(Some("feature/a"), &recent, &[], &[], None, |_| None);
+        assert_eq!(fresh.values, wanted);
     }
 
     fn held(numbers: &[u64]) -> Vec<PrUrl> {

@@ -271,6 +271,17 @@ impl ConversationLinks {
             .collect()
     }
 
+    pub fn branch_pull_requests(&self) -> Vec<&PrUrl> {
+        self.links
+            .iter()
+            .filter(|l| l.source == LinkSource::Branch)
+            .filter_map(|l| match &l.value {
+                LinkValue::Pr(url) => Some(url),
+                LinkValue::Jira(_) => None,
+            })
+            .collect()
+    }
+
     pub fn folder(&self) -> Option<&str> {
         self.folder.as_deref()
     }
