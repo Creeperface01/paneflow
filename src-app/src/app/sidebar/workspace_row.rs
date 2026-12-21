@@ -203,6 +203,19 @@ impl PaneFlowApp {
             .flex()
             .flex_col()
             .rounded(rail_row_radius())
+            .drag_over::<crate::app::fork_jira_rail::ForkJiraIssueDrag>(move |style, _, _, _| {
+                style.bg(ui.text.opacity(0.5))
+            })
+            .on_drop(cx.listener(
+                move |this, drag: &crate::app::fork_jira_rail::ForkJiraIssueDrag, window, cx| {
+                    this.fork_start_issue(
+                        &drag.key,
+                        crate::app::fork_jira_rail::IssueTarget::Workspace(ws_id),
+                        window,
+                        cx,
+                    )
+                },
+            ))
             .child(row)
     }
 

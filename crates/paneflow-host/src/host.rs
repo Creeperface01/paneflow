@@ -1247,6 +1247,7 @@ impl SessionHost {
                 .iter()
                 .filter(|(key, _)| crate::env::is_valid_env_name(key))
                 .filter(|(key, _)| !crate::env::is_forbidden_child_env_key(key))
+                .filter(|(key, _)| !crate::env::is_launch_only_env_key(key))
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect(),
             cols,

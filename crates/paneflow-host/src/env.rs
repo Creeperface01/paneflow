@@ -83,6 +83,14 @@ pub fn is_valid_env_name(key: &str) -> bool {
     !key.is_empty() && !key.contains('=') && !key.contains('\0')
 }
 
+pub const LAUNCH_ONLY_ENV: &[&str] = &["PANEFLOW_FORK_FIRST_MESSAGE"];
+
+pub fn is_launch_only_env_key(key: &str) -> bool {
+    LAUNCH_ONLY_ENV
+        .iter()
+        .any(|known| key.eq_ignore_ascii_case(known))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

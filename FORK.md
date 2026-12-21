@@ -111,6 +111,11 @@ The fork keeps three files in the PaneFlow home: `<home>/fork/last-dots.json`, w
 | `src-app/src/window_chrome/title_bar.rs` | `TitleBar`, field `fork_jira_open`; `new`; `render_trailing`; `TitleBarEvent::ToggleForkJira` | The `toggle-fork-jira` button (`icons/list-details.svg`, `Jira issues`), built like the Changes dock toggle and placed before it, tinted while the rail is open |
 | `src-app/src/app/event_handlers/mod.rs` | `handle_title_bar_event`, the `ToggleForkJira` arm | Calls `fork_toggle_jira_rail` |
 | `src-app/src/app/sessions_sidebar.rs` | `open_sessions_sidebar_for_pane` | Calls `fork_close_jira_rail` before it opens, so one right rail shows at a time |
+| `src-app/src/terminal/shell.rs` | `resolve_default_shell` | `pub(crate)`, so a Claude tab started from a Jira issue references `PANEFLOW_FORK_FIRST_MESSAGE` in the syntax of the shell its pane spawns (`fork_claude_tab::first_message_argument`) |
+| `src-app/src/app/sidebar/workspace_row.rs` | `render_workspace_row`, the `ws-drop-{ws_id}` element | Takes the sidebar's drop colour while a Jira issue (`ForkJiraIssueDrag`) is dragged over it, and on the drop calls `fork_start_issue` with `IssueTarget::Workspace`, which always opens a new Claude tab in that project |
+| `crates/paneflow-host/src/env.rs` | `LAUNCH_ONLY_ENV`, `is_launch_only_env_key` (new) | Name `PANEFLOW_FORK_FIRST_MESSAGE`, a variable a pane's shell receives but no session record keeps |
+| `crates/paneflow-host/src/host.rs` | `SessionHost::create` | The manifest's `launch.env` leaves the launch-only keys out, so an issue's first message never reaches the host's on-disk session record, a session listing or a respawned generation; the shell still gets it through `launch_env` |
+| `crates/paneflow-host/src/host/tests.rs` | `a_launch_only_variable_reaches_the_shell_but_never_the_session_record` (new) | Fork test |
 
 ### Claude permissions
 

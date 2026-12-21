@@ -52,10 +52,6 @@ impl ForkLinks {
         &mut self.store
     }
 
-    #[allow(
-        dead_code,
-        reason = "a Claude tab started from an issue holds its link from Task 10"
-    )]
     pub(crate) fn hold_launch(&mut self, surface: u64, value: LinkValue) {
         self.pending_launch.insert(surface, value);
     }
@@ -276,10 +272,6 @@ impl PaneFlowApp {
         tab_links(self.fork_links.store(), &tab_conversations(tab, cx))
     }
 
-    #[allow(
-        dead_code,
-        reason = "the Jira rail's row click finds the tabs of an issue from Task 10"
-    )]
     pub(crate) fn fork_tabs_with_jira_key(&self, key: &JiraKey, cx: &App) -> Vec<(usize, usize)> {
         let mut found = Vec::new();
         for (ws_idx, ws) in self.workspaces.iter().enumerate() {

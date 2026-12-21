@@ -6,15 +6,17 @@ use gpui::{
     IntoElement, KeyDownEvent, MouseButton, ParentElement, SharedString, Styled, Window, div,
     prelude::*, px, svg,
 };
-use paneflow_fork::JiraKey;
-use paneflow_fork::jira::{JiraIssue, StatusCategory};
+use paneflow_fork::jira::{JiraIssue, StatusCategory, first_message};
+use paneflow_fork::{JiraKey, LinkValue};
 
 use crate::app::constants::{
     cockpit_chrome_background, sidebar_finished_color, sidebar_tab_hover_background,
 };
+use crate::app::fork_claude_tab::ClaudeStart;
 use crate::app::pull_request::PrState;
 use crate::pane_drag::DragPreview;
 use crate::settings::components::secondary_button;
+use crate::sidebar_title::clean_sidebar_title;
 use crate::theme::UiColors;
 use crate::ui_primitives::{
     AccessibleControlExt, AnimatedHover, AnimatedHoverExt, BODY, BODY_EMPHASIS, FilterFieldGlyph,
@@ -36,6 +38,7 @@ const NO_ISSUES: &str = "No unfinished issues assigned to you.";
 const NO_MATCHING_ISSUES: &str = "No matching issues.";
 const LOADING_ISSUES: &str = "Loading issues…";
 const IN_A_TAB: &str = "● in a tab";
+const OPEN_A_PROJECT: &str = "Open a project first.";
 const ISSUE_ICON: &str = "icons/list-details.svg";
 const REFRESH_ICON: &str = "icons/refresh.svg";
 
@@ -57,6 +60,18 @@ const DONE_FILL_ALPHA: f32 = 0.16;
 pub(crate) struct ForkJiraIssueDrag {
     pub key: JiraKey,
     pub summary: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IssueTarget {
+    Selected,
+    Workspace(u64),
+}
+
+pub(crate) fn issue_title(key: &JiraKey, summary: &str) -> String {
+    let line = summary.lines().next().unwrap_or_default();
+    clean_sidebar_title(&format!("{} {line}", key.as_str()))
+        .unwrap_or_else(|| key.as_str().to_string())
 }
 
 pub(crate) fn filter_issues<'a>(issues: &'a [JiraIssue], query: &str) -> Vec<&'a JiraIssue> {
@@ -162,7 +177,12 @@ fn status_lozenge(issue: &JiraIssue, ui: UiColors) -> AnyElement {
         .into_any_element()
 }
 
-fn issue_row(issue: &JiraIssue, in_tab: bool, ui: UiColors) -> AnyElement {
+fn issue_row(
+    issue: &JiraIssue,
+    in_tab: bool,
+    ui: UiColors,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let hover_background = sidebar_tab_hover_background();
     let drag = ForkJiraIssueDrag {
         key: issue.key.clone(),
@@ -228,6 +248,7 @@ fn issue_row(issue: &JiraIssue, in_tab: bool, ui: UiColors) -> AnyElement {
                 icon: SharedString::from(ISSUE_ICON),
             })
         })
+        .on_click(on_click)
         .animated_hover(move |style, delta| {
             style.bg(lerp_color(
                 hover_background.opacity(0.0),
@@ -550,12 +571,64 @@ impl PaneFlowApp {
                 .into_any_element();
         }
         let in_tabs = self.fork_jira_keys_in_tabs(cx);
-        list.children(
-            issues
-                .into_iter()
-                .map(|issue| issue_row(issue, in_tabs.contains(&issue.key), ui)),
-        )
+        list.children(issues.into_iter().map(|issue| {
+            let key = issue.key.clone();
+            let on_click = cx.listener(move |this, event: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if event.click_count() == 1 {
+                    this.fork_start_issue(&key, IssueTarget::Selected, window, cx);
+                }
+            });
+            issue_row(issue, in_tabs.contains(&issue.key), ui, on_click)
+        }))
         .into_any_element()
+    }
+
+    pub(crate) fn fork_start_issue(
+        &mut self,
+        key: &JiraKey,
+        target: IssueTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws_idx = match target {
+            IssueTarget::Selected => {
+                if let Some(&(ws_idx, tab_idx)) = self.fork_tabs_with_jira_key(key, cx).first() {
+                    self.clear_sidebar_selection(cx);
+                    self.select_workspace_tab(ws_idx, tab_idx, window, cx);
+                    return;
+                }
+                let Some(ws_idx) = self.shown_workspace_idx() else {
+                    self.show_toast(OPEN_A_PROJECT, cx);
+                    return;
+                };
+                ws_idx
+            }
+            IssueTarget::Workspace(id) => {
+                let Some(ws_idx) = self.workspaces.iter().position(|ws| ws.id == id) else {
+                    return;
+                };
+                ws_idx
+            }
+        };
+        let summary = self.fork_issue_summary(key);
+        let start = ClaudeStart {
+            message: first_message(&self.fork_jira.settings.first_message, key, &summary),
+            title: issue_title(key, &summary),
+            link: LinkValue::Jira(key.clone()),
+        };
+        self.open_claude_tab_with(ws_idx, start, window, cx);
+    }
+
+    fn fork_issue_summary(&self, key: &JiraKey) -> String {
+        self.fork_jira
+            .cache
+            .issues
+            .iter()
+            .find(|issue| issue.key == *key)
+            .or_else(|| self.fork_jira_detail(key))
+            .map(|issue| issue.summary.clone())
+            .unwrap_or_default()
     }
 
     fn fork_jira_keys_in_tabs(&self, cx: &App) -> HashSet<JiraKey> {
@@ -618,6 +691,22 @@ mod tests {
         assert_eq!(keys("sso tim"), ["CXMDEV-1720"]);
         assert_eq!(keys(" pdf "), ["ELIS-9"]);
         assert!(keys("no such issue").is_empty());
+    }
+
+    #[test]
+    fn issue_titles_use_the_key_and_the_first_summary_line() {
+        let key = JiraKey::parse("CXMDEV-1720").expect("key");
+        assert_eq!(
+            issue_title(&key, "Hub login loops after SSO timeout"),
+            "CXMDEV-1720 Hub login loops after SSO timeout"
+        );
+        assert_eq!(
+            issue_title(&key, "Hub login loops\nafter SSO timeout"),
+            "CXMDEV-1720 Hub login loops"
+        );
+        assert_eq!(issue_title(&key, "  Hub\tlogin  "), "CXMDEV-1720 Hub login");
+        assert_eq!(issue_title(&key, ""), "CXMDEV-1720");
+        assert_eq!(issue_title(&key, "\nafter"), "CXMDEV-1720");
     }
 
     #[test]

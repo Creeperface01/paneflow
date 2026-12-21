@@ -3164,3 +3164,54 @@ fn the_final_text_is_served_while_its_cold_write_is_still_queued() {
     let cold = host.text(&session).unwrap();
     assert!(cold.available && cold.text == text.text);
 }
+
+#[test]
+fn a_launch_only_variable_reaches_the_shell_but_never_the_session_record() {
+    let home = tempfile::tempdir().unwrap();
+    let host = SessionHost::open(home.path(), Path::new("launch-only-env")).unwrap();
+    let mut request = shell_request(80, 24);
+    request.env = BTreeMap::from([
+        (
+            "PANEFLOW_FORK_FIRST_MESSAGE".to_string(),
+            "first-message-reached-the-shell".to_string(),
+        ),
+        ("LAB_KEEP".to_string(), "kept".to_string()),
+    ]);
+    let created = host.create(request).unwrap();
+    let session = created.manifest.session.clone();
+    assert_eq!(
+        created
+            .manifest
+            .launch
+            .env
+            .get("LAB_KEEP")
+            .map(String::as_str),
+        Some("kept")
+    );
+    assert!(
+        !created
+            .manifest
+            .launch
+            .env
+            .contains_key("PANEFLOW_FORK_FIRST_MESSAGE"),
+        "the first message is never stored as launch metadata"
+    );
+    let on_disk =
+        std::fs::read_to_string(crate::manifest::manifest_path(home.path(), &session)).unwrap();
+    assert!(!on_disk.contains("first-message-reached-the-shell"));
+    let print = if cfg!(windows) {
+        "echo got:%PANEFLOW_FORK_FIRST_MESSAGE%\r\n"
+    } else {
+        "printf 'got:%s\\n' \"$PANEFLOW_FORK_FIRST_MESSAGE\"\n"
+    };
+    host.input(&session, None, print.as_bytes().to_vec())
+        .unwrap();
+    assert!(
+        wait_until(Duration::from_secs(15), || {
+            host.text(&session)
+                .is_ok_and(|text| text.text.contains("got:first-message-reached-the-shell"))
+        }),
+        "the shell sees the first message"
+    );
+    let _ = host.stop(&session, None);
+}

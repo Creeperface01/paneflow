@@ -210,7 +210,7 @@ if (-not $global:__paneflow_prompt_wrapped) {
 __paneflow_path_prepend
 "#;
 
-pub(super) fn resolve_default_shell(configured: Option<&str>) -> String {
+pub(crate) fn resolve_default_shell(configured: Option<&str>) -> String {
     resolve_shell_for_spawn(configured).0
 }
 
