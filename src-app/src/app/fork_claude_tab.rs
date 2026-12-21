@@ -463,4 +463,13 @@ mod tests {
             FIRST_MESSAGE_ENV
         ));
     }
+
+    #[test]
+    fn the_shell_reference_and_the_host_name_the_same_variable() {
+        for quoting in [ShellQuoting::Posix, ShellQuoting::PowerShell] {
+            let argument = first_message_argument(quoting).expect("an argument");
+            assert!(argument.contains(FIRST_MESSAGE_ENV), "{argument}");
+        }
+        assert!(paneflow_host::env::LAUNCH_ONLY_ENV.contains(&FIRST_MESSAGE_ENV));
+    }
 }

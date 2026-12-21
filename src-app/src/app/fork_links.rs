@@ -24,6 +24,7 @@ pub(crate) struct ForkLinks {
     awaiting_key: HashMap<String, Vec<(String, u64)>>,
     following: HashMap<String, bool>,
     followed_at: HashMap<String, Instant>,
+    jira_epoch: u64,
     followed_branch: HashMap<String, String>,
     pub(crate) pr_info: ForkPrInfo,
     pub(crate) chip_menu: Option<ChipMenu>,
@@ -138,6 +139,13 @@ impl ForkLinks {
         self.followed_at
             .get(conversation)
             .map(|at| now.saturating_duration_since(*at))
+    }
+
+    pub(crate) fn refollow_on_jira_change(&mut self, jira_epoch: u64) {
+        if self.jira_epoch != jira_epoch {
+            self.jira_epoch = jira_epoch;
+            self.followed_at.clear();
+        }
     }
 
     pub(crate) fn followed_branch(&self, conversation: &str) -> Option<&str> {
@@ -370,6 +378,23 @@ mod tests {
         assert!(links.set_folder("a", "/w/third"));
         assert!(!links.set_folder("a", "/w/third"));
         assert!(!links.set_folder("a", "not/absolute"));
+    }
+
+    #[test]
+    fn a_jira_connection_change_lets_every_conversation_follow_again() {
+        let now = Instant::now();
+        let mut links = ForkLinks::load(None);
+        links.refollow_on_jira_change(3);
+        links.note_followed("a", now);
+        links.note_followed("b", now);
+        links.refollow_on_jira_change(3);
+        assert!(links.followed_age("a", now).is_some());
+        links.refollow_on_jira_change(4);
+        assert_eq!(links.followed_age("a", now), None);
+        assert_eq!(links.followed_age("b", now), None);
+        links.note_followed("a", now);
+        links.refollow_on_jira_change(4);
+        assert!(links.followed_age("a", now).is_some());
     }
 
     #[test]

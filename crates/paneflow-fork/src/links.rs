@@ -112,8 +112,8 @@ impl PrUrl {
         }
         Some(PrUrl {
             host: host.to_ascii_lowercase(),
-            owner: owner.to_string(),
-            repo: repo.to_string(),
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
             number,
         })
     }
@@ -508,7 +508,7 @@ mod tests {
     #[test]
     fn pull_request_urls_parse_canonically() {
         let parsed = PrUrl::parse("https://GitHub.com/Owner/elis/pull/491/files#diff").expect("pr");
-        assert_eq!(parsed.url(), "https://github.com/Owner/elis/pull/491");
+        assert_eq!(parsed.url(), "https://github.com/owner/elis/pull/491");
         assert_eq!(parsed.number(), 491);
         assert_eq!(parsed.repo(), "elis");
         for bad in [
@@ -519,6 +519,22 @@ mod tests {
         ] {
             assert!(PrUrl::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_pull_request_url_ignores_the_case_of_its_owner_and_repo() {
+        let mixed = PrUrl::parse("https://github.com/Foo/Bar/pull/1").expect("pr");
+        let lower = PrUrl::parse("https://github.com/foo/bar/pull/1").expect("pr");
+        assert_eq!(mixed, lower);
+        assert_eq!(mixed.url(), "https://github.com/foo/bar/pull/1");
+        assert_eq!(mixed.repo(), "bar");
+        let saved = r#"{"version":1,"conversations":{"c":{"links":[
+            {"value":{"pr":"https://github.com/Foo/Bar/pull/1"},"source":"claude"},
+            {"value":{"pr":"https://github.com/foo/bar/pull/1"},"source":"branch"}],
+            "dismissed":[],"folder":null}}}"#;
+        let decoded = LinkStore::decode(saved);
+        let held = decoded.get("c").expect("c");
+        assert_eq!(held.pull_requests(), vec![&lower]);
     }
 
     #[test]

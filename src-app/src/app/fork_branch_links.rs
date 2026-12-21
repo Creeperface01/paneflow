@@ -141,7 +141,10 @@ impl ForkPrInfo {
 
     fn note_view_failure(&mut self, url: &PrUrl, now: Instant) {
         self.view_failed.insert(url.url(), now);
-        self.store(url, None, now);
+        match self.entries.get_mut(&url.url()) {
+            Some(entry) => entry.at = now,
+            None => self.store(url, None, now),
+        }
     }
 
     fn prune(&mut self, now: Instant) {
@@ -1029,6 +1032,22 @@ mod tests {
         assert_eq!(cache.due(&shown, after), shown.to_vec());
         cache.prune(after);
         assert!(cache.view_failed.is_empty());
+    }
+
+    #[test]
+    fn a_failing_view_keeps_the_pull_request_details_already_known() {
+        let start = Instant::now();
+        let mut cache = ForkPrInfo::default();
+        let known = info(1, PrState::Open);
+        cache.store(&pr_url(1), Some(known.clone()), start);
+        let failed = start + Duration::from_secs(300);
+        cache.note_view_failure(&pr_url(1), failed);
+        assert_eq!(cache.get(&pr_url(1)), Some(&known));
+        assert!(!cache.is_stale(&pr_url(1), failed + Duration::from_secs(299)));
+        assert_eq!(cache.view_failed.get(&pr_url(1).url()), Some(&failed));
+        cache.note_view_failure(&pr_url(2), failed);
+        assert_eq!(cache.get(&pr_url(2)), None);
+        assert!(!cache.is_stale(&pr_url(2), failed));
     }
 
     #[test]

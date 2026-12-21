@@ -53,6 +53,7 @@ struct SearchAsked {
     site: String,
     email: String,
     jql: String,
+    epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +310,7 @@ impl ForkJira {
     }
 
     fn connect(&mut self, token: Option<Secret>, source: TokenSource) {
+        self.token_epoch += 1;
         self.token_source = if token.is_some() {
             source
         } else {
@@ -323,14 +325,12 @@ impl ForkJira {
             });
     }
 
-    fn still_on(&self, site: &str, email: &str) -> bool {
-        self.conn
-            .as_ref()
-            .is_some_and(|conn| conn.site == site && conn.email == email)
+    fn still_on(&self, site: &str, email: &str, epoch: u64) -> bool {
+        answers_current(self.conn.as_ref(), self.token_epoch, site, email, epoch)
     }
 
     fn still_asks(&self, asked: &SearchAsked) -> bool {
-        self.settings.jql == asked.jql && self.still_on(&asked.site, &asked.email)
+        self.settings.jql == asked.jql && self.still_on(&asked.site, &asked.email, asked.epoch)
     }
 
     fn set_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -407,6 +407,16 @@ fn env_token_from(value: Option<String>) -> Option<Secret> {
     let value = value?;
     let token = value.trim();
     (!token.is_empty()).then(|| Secret(token.to_string()))
+}
+
+fn answers_current(
+    conn: Option<&JiraConn>,
+    token_epoch: u64,
+    site: &str,
+    email: &str,
+    asked_epoch: u64,
+) -> bool {
+    asked_epoch == token_epoch && conn.is_some_and(|conn| conn.site == site && conn.email == email)
 }
 
 fn stored_token(account: &str, bytes: Vec<u8>, email: &str) -> Option<Secret> {
@@ -617,6 +627,8 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn fork_refresh_links(&mut self, cx: &mut Context<Self>) {
+        self.fork_links
+            .refollow_on_jira_change(self.fork_jira.token_epoch);
         self.fork_refresh_branch_links(cx);
         self.fork_jira_refresh_rail_if_open(cx);
         if self.fork_jira.conn.is_none() {
@@ -704,6 +716,7 @@ impl PaneFlowApp {
             site: conn.site.clone(),
             email: conn.email.clone(),
             jql: jql.clone(),
+            epoch: self.fork_jira.token_epoch,
         };
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -711,6 +724,7 @@ impl PaneFlowApp {
             let _ = this.update(cx, |app, cx| {
                 app.fork_jira.rail_refreshing = false;
                 if !app.fork_jira.still_asks(&asked) {
+                    app.fork_jira.rail_last_attempt = None;
                     app.fork_jira_refresh_rail_if_open(cx);
                     cx.notify();
                     return;
@@ -778,12 +792,13 @@ impl PaneFlowApp {
         self.fork_jira.inflight.insert(key.as_str().to_string());
         let key = key.clone();
         let (site, email) = (conn.site.clone(), conn.email.clone());
+        let epoch = self.fork_jira.token_epoch;
         cx.spawn(async move |this, cx| {
             let asked = key.clone();
             let result = smol::unblock(move || jira_issue(&conn.site, &conn, &asked)).await;
             let _ = this.update(cx, |app, cx| {
                 app.fork_jira.inflight.remove(key.as_str());
-                if !app.fork_jira.still_on(&site, &email) {
+                if !app.fork_jira.still_on(&site, &email, epoch) {
                     return;
                 }
                 let now = unix_now();
@@ -802,6 +817,9 @@ impl PaneFlowApp {
                             .insert(key.as_str().to_string(), now);
                         if let Some(until) = pause_until_after(&error, now) {
                             app.fork_jira.paused_until = Some(until);
+                        }
+                        if let Some(message) = detail_rail_error(&error) {
+                            app.fork_jira.rail_error = Some(message);
                         }
                         cx.notify();
                     }
@@ -940,6 +958,10 @@ fn pause_until_after(error: &JiraError, now: u64) -> Option<u64> {
         JiraError::Unauthorized | JiraError::Network(_) | JiraError::Status(429 | 500..=599)
     )
     .then_some(now + PAUSE_SECS)
+}
+
+fn detail_rail_error(error: &JiraError) -> Option<String> {
+    matches!(error, JiraError::Unauthorized).then(|| error.to_string())
 }
 
 fn due_keys(
@@ -1146,6 +1168,40 @@ mod tests {
         assert_eq!(format!("{token:?}"), "Secret(..)");
         assert!(env_token_from(Some("   ".to_string())).is_none());
         assert!(env_token_from(None).is_none());
+    }
+
+    #[test]
+    fn an_answer_counts_only_for_the_connection_and_token_that_asked() {
+        let asked = conn("https://x.atlassian.net");
+        let current = Some(&asked);
+        let (site, email) = (asked.site.as_str(), asked.email.as_str());
+        assert!(answers_current(current, 7, site, email, 7));
+        assert!(!answers_current(current, 8, site, email, 7));
+        assert!(!answers_current(
+            current,
+            7,
+            "https://y.atlassian.net",
+            email,
+            7
+        ));
+        assert!(!answers_current(current, 7, site, "other@b.c", 7));
+        assert!(!answers_current(None, 7, site, email, 7));
+    }
+
+    #[test]
+    fn a_refused_detail_tells_the_rail_but_other_detail_errors_do_not() {
+        assert_eq!(
+            detail_rail_error(&JiraError::Unauthorized),
+            Some(JiraError::Unauthorized.to_string())
+        );
+        for quiet in [
+            JiraError::Status(404),
+            JiraError::Status(500),
+            JiraError::Network("the connection failed".to_string()),
+            JiraError::Parse,
+        ] {
+            assert_eq!(detail_rail_error(&quiet), None, "{quiet:?}");
+        }
     }
 
     #[test]
