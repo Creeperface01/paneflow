@@ -231,7 +231,7 @@ impl JiraCache {
             .filter_map(|item| serde_json::from_value::<JiraIssue>(item.clone()).ok())
             .take(CACHE_ISSUES_CAP)
             .collect();
-        let details = root
+        let mut details: Vec<(String, CachedDetail)> = root
             .get("details")
             .and_then(serde_json::Value::as_object)
             .into_iter()
@@ -241,8 +241,10 @@ impl JiraCache {
                 let detail = serde_json::from_value::<CachedDetail>(item.clone()).ok()?;
                 Some((key.as_str().to_string(), detail))
             })
-            .take(CACHE_DETAILS_CAP)
             .collect();
+        details.sort_by(|a, b| b.1.at.cmp(&a.1.at).then_with(|| a.0.cmp(&b.0)));
+        details.truncate(CACHE_DETAILS_CAP);
+        let details = details.into_iter().collect();
         JiraCache {
             fetched_at: root.get("fetched_at").and_then(serde_json::Value::as_u64),
             issues,
@@ -496,5 +498,22 @@ mod tests {
             jira_cache_path_in(home),
             home.join("fork").join("jira-cache.json")
         );
+    }
+
+    #[test]
+    fn decode_keeps_the_newest_thousand_details() {
+        let mut details = serde_json::Map::new();
+        for n in 1..=1_005u64 {
+            details.insert(
+                format!("CXM-{n}"),
+                serde_json::json!({"at": n, "issue": null}),
+            );
+        }
+        let text = serde_json::json!({"version": CACHE_VERSION, "details": details}).to_string();
+        let decoded = JiraCache::decode(&text);
+        assert_eq!(decoded.details.len(), 1_000);
+        assert!(decoded.details.contains_key("CXM-1005"));
+        assert!(decoded.details.contains_key("CXM-6"));
+        assert!(!decoded.details.contains_key("CXM-5"));
     }
 }

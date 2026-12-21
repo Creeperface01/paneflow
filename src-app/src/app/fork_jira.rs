@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -156,13 +156,10 @@ pub(crate) struct ForkJira {
     pub(crate) settings: JiraSettings,
     settings_path: Option<PathBuf>,
     settings_order: Arc<WriteOrder>,
-    #[allow(
-        dead_code,
-        reason = "the Jira rail saves its issue list here from Task 9"
-    )]
     pub(crate) cache_path: Option<PathBuf>,
     cache_order: Arc<WriteOrder>,
     inflight: HashSet<String>,
+    detail_failed_at: HashMap<String, u64>,
     pub(crate) paused_until: Option<u64>,
     pub(crate) conn: Option<JiraConn>,
     pub(crate) token_source: TokenSource,
@@ -213,6 +210,7 @@ impl ForkJira {
             cache_path,
             cache_order: Arc::default(),
             inflight: HashSet::new(),
+            detail_failed_at: HashMap::new(),
             paused_until: None,
             conn: None,
             token_source: TokenSource::None,
@@ -537,6 +535,7 @@ impl PaneFlowApp {
             unix_now(),
             &self.fork_jira.inflight,
             self.fork_jira.paused_until,
+            &self.fork_jira.detail_failed_at,
         );
         match lookup {
             DetailLookup::Known(answer) => Some(answer),
@@ -562,8 +561,32 @@ impl PaneFlowApp {
                 }
             }
         }
-        for key in keys {
-            self.fork_jira_fetch(&key, cx);
+        let now = unix_now();
+        let live: HashSet<String> = keys.iter().map(|key| key.as_str().to_string()).collect();
+        let before = self.fork_jira.cache.details.len();
+        prune_details(
+            &mut self.fork_jira.cache,
+            &mut self.fork_jira.detail_failed_at,
+            &live,
+            now,
+        );
+        if self.fork_jira.cache.details.len() != before {
+            self.fork_jira_persist_cache(cx);
+        }
+        let names: Vec<String> = keys.iter().map(|key| key.as_str().to_string()).collect();
+        let due = due_keys(
+            &self.fork_jira.cache,
+            &names,
+            now,
+            &self.fork_jira.inflight,
+            self.fork_jira.paused_until,
+            &self.fork_jira.detail_failed_at,
+        );
+        for key in keys
+            .iter()
+            .filter(|key| due.iter().any(|name| name == key.as_str()))
+        {
+            self.fork_jira_fetch(key, cx);
         }
     }
 
@@ -591,6 +614,7 @@ impl PaneFlowApp {
             now,
             &self.fork_jira.inflight,
             self.fork_jira.paused_until,
+            &self.fork_jira.detail_failed_at,
         ) {
             return;
         }
@@ -605,6 +629,7 @@ impl PaneFlowApp {
                 match result {
                     Ok(issue) => {
                         app.fork_jira.last_error = None;
+                        app.fork_jira.detail_failed_at.remove(key.as_str());
                         app.fork_jira
                             .cache
                             .details
@@ -612,6 +637,9 @@ impl PaneFlowApp {
                         app.fork_jira_detail_arrived(&key, cx);
                     }
                     Err(error) => {
+                        app.fork_jira
+                            .detail_failed_at
+                            .insert(key.as_str().to_string(), now);
                         if let Some(until) = pause_until_after(&error, now) {
                             app.fork_jira.paused_until = Some(until);
                         }
@@ -674,6 +702,8 @@ impl PaneFlowApp {
 
 const DETAIL_FRESH_SECS: u64 = 300;
 const PAUSE_SECS: u64 = 300;
+const DETAIL_FETCHES_PER_TICK: usize = 4;
+const DETAIL_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
 
 #[allow(
     dead_code,
@@ -703,8 +733,15 @@ fn detail_needs_fetch(
     now: u64,
     inflight: &HashSet<String>,
     paused_until: Option<u64>,
+    failed_at: &HashMap<String, u64>,
 ) -> bool {
     if paused_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    if failed_at
+        .get(key)
+        .is_some_and(|at| now.saturating_sub(*at) < PAUSE_SECS)
+    {
         return false;
     }
     !inflight.contains(key) && confirmed(cache, key, now).is_none()
@@ -721,6 +758,7 @@ fn detail_lookup(
     now: u64,
     inflight: &HashSet<String>,
     paused_until: Option<u64>,
+    failed_at: &HashMap<String, u64>,
 ) -> DetailLookup {
     if !connected {
         return DetailLookup::Known(false);
@@ -728,7 +766,7 @@ fn detail_lookup(
     if let Some(answer) = confirmed(cache, key, now) {
         return DetailLookup::Known(answer);
     }
-    if detail_needs_fetch(cache, key, now, inflight, paused_until) {
+    if detail_needs_fetch(cache, key, now, inflight, paused_until, failed_at) {
         DetailLookup::Fetch
     } else {
         DetailLookup::Pending
@@ -736,7 +774,38 @@ fn detail_lookup(
 }
 
 fn pause_until_after(error: &JiraError, now: u64) -> Option<u64> {
-    matches!(error, JiraError::Unauthorized | JiraError::Network(_)).then_some(now + PAUSE_SECS)
+    matches!(
+        error,
+        JiraError::Unauthorized | JiraError::Network(_) | JiraError::Status(429 | 500..=599)
+    )
+    .then_some(now + PAUSE_SECS)
+}
+
+fn due_keys(
+    cache: &JiraCache,
+    keys: &[String],
+    now: u64,
+    inflight: &HashSet<String>,
+    paused_until: Option<u64>,
+    failed_at: &HashMap<String, u64>,
+) -> Vec<String> {
+    keys.iter()
+        .filter(|key| detail_needs_fetch(cache, key, now, inflight, paused_until, failed_at))
+        .take(DETAIL_FETCHES_PER_TICK)
+        .cloned()
+        .collect()
+}
+
+fn prune_details(
+    cache: &mut JiraCache,
+    failed_at: &mut HashMap<String, u64>,
+    live: &HashSet<String>,
+    now: u64,
+) {
+    cache.details.retain(|key, detail| {
+        live.contains(key) || now.saturating_sub(detail.at) < DETAIL_KEEP_SECS
+    });
+    failed_at.retain(|_, at| now.saturating_sub(*at) < PAUSE_SECS);
 }
 
 #[cfg(test)]
@@ -942,6 +1011,10 @@ mod tests {
         seen(&rx);
     }
 
+    fn nofail() -> HashMap<String, u64> {
+        HashMap::new()
+    }
+
     fn issue(raw: &str) -> JiraIssue {
         JiraIssue {
             key: JiraKey::parse(raw).expect("key"),
@@ -971,9 +1044,16 @@ mod tests {
         let missing = cache_with("CXM-1", 1_000, false);
         assert_eq!(confirmed(&found, "CXM-1", 1_299), Some(true));
         assert_eq!(confirmed(&missing, "CXM-1", 1_299), Some(false));
-        assert!(!detail_needs_fetch(&found, "CXM-1", 1_299, &none, None));
+        assert!(!detail_needs_fetch(
+            &found,
+            "CXM-1",
+            1_299,
+            &none,
+            None,
+            &nofail()
+        ));
         assert_eq!(
-            detail_lookup(true, &found, "CXM-1", 1_299, &none, None),
+            detail_lookup(true, &found, "CXM-1", 1_299, &none, None, &nofail()),
             DetailLookup::Known(true)
         );
     }
@@ -983,22 +1063,37 @@ mod tests {
         let mut inflight = HashSet::new();
         let stale = cache_with("CXM-1", 1_000, true);
         assert_eq!(confirmed(&stale, "CXM-1", 1_300), None);
-        assert!(detail_needs_fetch(&stale, "CXM-1", 1_300, &inflight, None));
+        assert!(detail_needs_fetch(
+            &stale,
+            "CXM-1",
+            1_300,
+            &inflight,
+            None,
+            &nofail()
+        ));
         assert!(detail_needs_fetch(
             &JiraCache::default(),
             "CXM-2",
             1_300,
             &inflight,
-            None
+            None,
+            &nofail()
         ));
         assert_eq!(
-            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None),
+            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None, &nofail()),
             DetailLookup::Fetch
         );
         inflight.insert("CXM-1".to_string());
-        assert!(!detail_needs_fetch(&stale, "CXM-1", 1_300, &inflight, None));
+        assert!(!detail_needs_fetch(
+            &stale,
+            "CXM-1",
+            1_300,
+            &inflight,
+            None,
+            &nofail()
+        ));
         assert_eq!(
-            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None),
+            detail_lookup(true, &stale, "CXM-1", 1_300, &inflight, None, &nofail()),
             DetailLookup::Pending
         );
     }
@@ -1007,12 +1102,20 @@ mod tests {
     fn without_a_connection_nothing_is_fetched_and_keys_are_unconfirmed() {
         let none = HashSet::new();
         assert_eq!(
-            detail_lookup(false, &JiraCache::default(), "CXM-1", 1_300, &none, None),
+            detail_lookup(
+                false,
+                &JiraCache::default(),
+                "CXM-1",
+                1_300,
+                &none,
+                None,
+                &nofail()
+            ),
             DetailLookup::Known(false)
         );
         let found = cache_with("CXM-1", 1_000, true);
         assert_eq!(
-            detail_lookup(false, &found, "CXM-1", 1_100, &none, None),
+            detail_lookup(false, &found, "CXM-1", 1_100, &none, None, &nofail()),
             DetailLookup::Known(false)
         );
     }
@@ -1036,10 +1139,11 @@ mod tests {
             "CXM-1",
             1_299,
             &none,
-            Some(1_300)
+            Some(1_300),
+            &nofail()
         ));
         assert_eq!(
-            detail_lookup(true, &empty, "CXM-1", 1_299, &none, Some(1_300)),
+            detail_lookup(true, &empty, "CXM-1", 1_299, &none, Some(1_300), &nofail()),
             DetailLookup::Pending
         );
         assert!(detail_needs_fetch(
@@ -1047,7 +1151,79 @@ mod tests {
             "CXM-1",
             1_300,
             &none,
-            Some(1_300)
+            Some(1_300),
+            &nofail()
         ));
+    }
+
+    #[test]
+    fn a_server_outage_or_throttle_pauses_but_a_missing_issue_does_not() {
+        assert_eq!(
+            pause_until_after(&JiraError::Status(429), 1_000),
+            Some(1_300)
+        );
+        assert_eq!(
+            pause_until_after(&JiraError::Status(500), 1_000),
+            Some(1_300)
+        );
+        assert_eq!(
+            pause_until_after(&JiraError::Status(503), 1_000),
+            Some(1_300)
+        );
+        assert_eq!(pause_until_after(&JiraError::Status(404), 1_000), None);
+        assert_eq!(pause_until_after(&JiraError::Status(400), 1_000), None);
+    }
+
+    #[test]
+    fn a_failed_key_waits_five_minutes_before_another_request() {
+        let none = HashSet::new();
+        let empty = JiraCache::default();
+        let failed = HashMap::from([("CXM-1".to_string(), 1_000)]);
+        assert!(!detail_needs_fetch(
+            &empty, "CXM-1", 1_299, &none, None, &failed
+        ));
+        assert!(detail_needs_fetch(
+            &empty, "CXM-1", 1_300, &none, None, &failed
+        ));
+        assert!(detail_needs_fetch(
+            &empty, "CXM-2", 1_299, &none, None, &failed
+        ));
+        assert_eq!(
+            detail_lookup(true, &empty, "CXM-1", 1_299, &none, None, &failed),
+            DetailLookup::Pending
+        );
+    }
+
+    #[test]
+    fn a_tick_starts_at_most_four_detail_fetches() {
+        let none = HashSet::new();
+        let keys: Vec<String> = (1..=9).map(|n| format!("CXM-{n}")).collect();
+        let due = due_keys(&JiraCache::default(), &keys, 1_000, &none, None, &nofail());
+        assert_eq!(due, ["CXM-1", "CXM-2", "CXM-3", "CXM-4"]);
+        let failed = HashMap::from([("CXM-1".to_string(), 990)]);
+        let due = due_keys(&JiraCache::default(), &keys, 1_000, &none, None, &failed);
+        assert_eq!(due, ["CXM-2", "CXM-3", "CXM-4", "CXM-5"]);
+    }
+
+    #[test]
+    fn old_details_of_unlinked_keys_are_pruned_after_a_week() {
+        let week = DETAIL_KEEP_SECS;
+        let now = 10 * week;
+        let mut cache = cache_with("CXM-1", now - week - 1, true);
+        for (key, at) in [("CXM-2", now - week - 1), ("CXM-3", now - week + 1)] {
+            cache.details.insert(
+                key.to_string(),
+                CachedDetail {
+                    at,
+                    issue: Some(issue(key)),
+                },
+            );
+        }
+        let mut failed = HashMap::from([("CXM-1".to_string(), now - 301)]);
+        let live = HashSet::from(["CXM-1".to_string()]);
+        prune_details(&mut cache, &mut failed, &live, now);
+        let kept: Vec<&str> = cache.details.keys().map(String::as_str).collect();
+        assert_eq!(kept, ["CXM-1", "CXM-3"]);
+        assert!(failed.is_empty());
     }
 }
