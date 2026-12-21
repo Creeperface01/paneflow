@@ -27,6 +27,7 @@ pub mod fleet_search;
 pub(crate) mod fork_branch_links;
 pub(crate) mod fork_claude_tab;
 pub(crate) mod fork_jira;
+pub(crate) mod fork_jira_rail;
 pub(crate) mod fork_links;
 pub(crate) mod fork_resume;
 pub(crate) mod host_agents;

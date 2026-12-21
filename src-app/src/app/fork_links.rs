@@ -278,7 +278,7 @@ impl PaneFlowApp {
 
     #[allow(
         dead_code,
-        reason = "the Jira rail finds the tabs of an issue from Task 9"
+        reason = "the Jira rail's row click finds the tabs of an issue from Task 10"
     )]
     pub(crate) fn fork_tabs_with_jira_key(&self, key: &JiraKey, cx: &App) -> Vec<(usize, usize)> {
         let mut found = Vec::new();

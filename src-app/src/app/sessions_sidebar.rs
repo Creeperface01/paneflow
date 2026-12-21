@@ -34,6 +34,7 @@ impl PaneFlowApp {
 
         self.dismiss_transient_surfaces();
 
+        self.fork_close_jira_rail(cx);
         self.set_sessions_sidebar_open(true, cx);
         self.agent_sessions.sessions_cwd = cwd_str.clone();
         self.agent_sessions.sessions_surface_id = surface_id;

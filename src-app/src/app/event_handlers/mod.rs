@@ -81,6 +81,9 @@ impl PaneFlowApp {
             title_bar::TitleBarEvent::ToggleDiffDock => {
                 self.toggle_diff_dock(cx);
             }
+            title_bar::TitleBarEvent::ToggleForkJira => {
+                self.fork_toggle_jira_rail(cx);
+            }
             title_bar::TitleBarEvent::ToggleFilesMenu { anchor, was_open } => {
                 self.dismiss_transient_surfaces();
                 self.title_bar_files_menu_open = (!was_open).then_some(*anchor);

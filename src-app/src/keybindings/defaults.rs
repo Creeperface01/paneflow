@@ -361,6 +361,11 @@ pub(super) const DEFAULTS: &[DefaultBinding] = &[
         context: None,
     },
     DefaultBinding {
+        key: "secondary-alt-j",
+        action_name: "toggle_fork_jira_rail",
+        context: None,
+    },
+    DefaultBinding {
         key: "secondary-alt-b",
         action_name: "toggle_diff_dock",
         context: None,

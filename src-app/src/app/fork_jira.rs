@@ -10,10 +10,12 @@ use paneflow_fork::jira::{
     self, CachedDetail, DEFAULT_FIRST_MESSAGE, DEFAULT_JQL, JiraCache, JiraIssue, JiraSettings,
     TOKEN_ENV, jira_cache_path_in, jira_settings_path_in, normalize_email, normalize_site,
 };
+use serde::{Deserialize, Serialize};
 
-use crate::PaneFlowApp;
+use crate::app::fork_jira_rail::FILTER_LABEL;
 use crate::app::fork_resume::{FileSnapshot, WriteOrder, read_fork_file};
 use crate::widgets::text_input::TextInput;
+use crate::{PaneFlowApp, SidebarWidthAnimation};
 
 const JIRA_TIMEOUT: Duration = Duration::from_secs(15);
 const JIRA_FIELDS: &str = "summary,status,priority";
@@ -45,6 +47,12 @@ pub(crate) struct JiraConn {
     pub site: String,
     pub email: String,
     token: Secret,
+}
+
+struct SearchAsked {
+    site: String,
+    email: String,
+    jql: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -165,9 +173,16 @@ pub(crate) struct ForkJira {
     pub(crate) token_source: TokenSource,
     env_token: Option<Secret>,
     token_epoch: u64,
+    token_pending: bool,
     pub(crate) cache: JiraCache,
-    #[allow(dead_code, reason = "the Jira rail shows it from Task 9")]
-    pub(crate) last_error: Option<String>,
+    ui_path: Option<PathBuf>,
+    ui_order: Arc<WriteOrder>,
+    pub(crate) rail_open: bool,
+    pub(crate) rail_animation: Option<SidebarWidthAnimation>,
+    pub(crate) rail_filter_input: Entity<TextInput>,
+    pub(crate) rail_error: Option<String>,
+    pub(crate) rail_refreshing: bool,
+    rail_last_attempt: Option<u64>,
     pub(crate) site_input: Entity<TextInput>,
     pub(crate) email_input: Entity<TextInput>,
     pub(crate) token_input: Entity<TextInput>,
@@ -193,6 +208,15 @@ impl ForkJira {
             .and_then(read_fork_file)
             .map(|text| JiraCache::decode(&text))
             .unwrap_or_default();
+        let ui_path = home.map(ui_path_in);
+        let ui = ui_path
+            .as_deref()
+            .and_then(read_fork_file)
+            .map(|text| ForkUi::decode(&text))
+            .unwrap_or_default();
+        let rail_filter_input = field("", FILTER_LABEL, FILTER_LABEL, cx);
+        cx.observe(&rail_filter_input, |_, _, cx| cx.notify())
+            .detach();
         let site_input = field(&settings.site, SITE_PLACEHOLDER, "Jira site", cx);
         let email_input = field(&settings.email, "name@company.com", "Jira email", cx);
         let token_input = field("", "Paste the API token", "Jira API token", cx);
@@ -216,8 +240,16 @@ impl ForkJira {
             token_source: TokenSource::None,
             env_token: env_token(),
             token_epoch: 0,
+            token_pending: false,
             cache,
-            last_error: None,
+            ui_path,
+            ui_order: Arc::default(),
+            rail_open: ui.jira_rail_open,
+            rail_animation: None,
+            rail_filter_input,
+            rail_error: None,
+            rail_refreshing: false,
+            rail_last_attempt: None,
             site_input,
             email_input,
             token_input,
@@ -229,11 +261,18 @@ impl ForkJira {
             testing: false,
         };
         jira.begin_token_read(cx);
+        if jira.rail_open {
+            cx.spawn(async move |this, cx| {
+                let _ = this.update(cx, |app, cx| app.fork_jira_refresh_rail_if_open(cx));
+            })
+            .detach();
+        }
         jira
     }
 
     fn begin_token_read(&mut self, cx: &mut Context<PaneFlowApp>) {
         self.token_epoch += 1;
+        self.token_pending = false;
         if let Some(token) = self.env_token.clone() {
             self.connect(Some(token), TokenSource::Env);
             return;
@@ -244,16 +283,19 @@ impl ForkJira {
         };
         let epoch = self.token_epoch;
         let read = cx.read_credentials(site);
+        self.token_pending = true;
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |app, cx| {
                 if app.fork_jira.token_epoch != epoch {
                     return;
                 }
+                app.fork_jira.token_pending = false;
                 match result {
                     Ok(found) => app.fork_jira.adopt_stored(found),
                     Err(error) => log::warn!("paneflow-fork: cannot read the Jira token: {error}"),
                 }
+                app.fork_jira_refresh_rail_if_open(cx);
                 cx.notify();
             });
         })
@@ -279,6 +321,14 @@ impl ForkJira {
                 email: self.settings.email.clone(),
                 token,
             });
+    }
+
+    fn still_asks(&self, asked: &SearchAsked) -> bool {
+        self.settings.jql == asked.jql
+            && self
+                .conn
+                .as_ref()
+                .is_some_and(|conn| conn.site == asked.site && conn.email == asked.email)
     }
 
     fn set_notice(&mut self, text: impl Into<String>, is_error: bool) {
@@ -382,11 +432,12 @@ impl PaneFlowApp {
     }
 
     pub(crate) fn fork_jira_save_settings(&mut self, cx: &mut Context<Self>) {
-        self.fork_jira.paused_until = None;
+        self.fork_jira_clear_pause();
         self.fork_jira.clear_notice();
         if self.fork_jira_commit_inputs(cx) == Some(true) {
             self.fork_jira.begin_token_read(cx);
         }
+        self.fork_jira_refresh_rail_if_open(cx);
         cx.notify();
     }
 
@@ -400,13 +451,14 @@ impl PaneFlowApp {
             return;
         }
         let token = Secret(token.to_string());
-        self.fork_jira.paused_until = None;
+        self.fork_jira_clear_pause();
         self.fork_jira.clear_notice();
         let Some(account_changed) = self.fork_jira_commit_inputs(cx) else {
             cx.notify();
             return;
         };
         self.fork_jira.token_epoch += 1;
+        self.fork_jira.token_pending = false;
         if account_changed {
             self.fork_jira.connect(None, TokenSource::None);
         }
@@ -427,6 +479,7 @@ impl PaneFlowApp {
                         app.fork_jira.replacing_token = false;
                         if app.fork_jira.token_epoch == epoch {
                             app.fork_jira.connect(Some(token), TokenSource::Keychain);
+                            app.fork_jira_refresh_rail_if_open(cx);
                         }
                     }
                     Err(error) => {
@@ -460,6 +513,7 @@ impl PaneFlowApp {
         }
         self.fork_jira.clear_notice();
         self.fork_jira.token_epoch += 1;
+        self.fork_jira.token_pending = false;
         let epoch = self.fork_jira.token_epoch;
         let delete = cx.delete_credentials(&self.fork_jira.settings.site);
         cx.spawn(async move |this, cx| {
@@ -545,6 +599,7 @@ impl PaneFlowApp {
 
     pub(crate) fn fork_refresh_links(&mut self, cx: &mut Context<Self>) {
         self.fork_refresh_branch_links(cx);
+        self.fork_jira_refresh_rail_if_open(cx);
         if self.fork_jira.conn.is_none() {
             return;
         }
@@ -587,12 +642,95 @@ impl PaneFlowApp {
         }
     }
 
-    #[allow(
-        dead_code,
-        reason = "the forced refresh of the Jira rail calls it from Task 9"
-    )]
     pub(crate) fn fork_jira_clear_pause(&mut self) {
         self.fork_jira.paused_until = None;
+        self.fork_jira.detail_failed_at.clear();
+        self.fork_jira.rail_last_attempt = None;
+    }
+
+    pub(crate) fn fork_jira_rail_set_up(&self) -> bool {
+        self.fork_jira.conn.is_some()
+            || (self.fork_jira.token_pending && self.fork_jira.settings.is_connected_shape())
+    }
+
+    pub(crate) fn fork_jira_refresh_rail_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.fork_jira.rail_open {
+            self.fork_refresh_jira_issues(false, cx);
+        }
+    }
+
+    pub(crate) fn fork_refresh_jira_issues(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(conn) = self.fork_jira.conn.clone() else {
+            return;
+        };
+        if self.fork_jira.rail_refreshing {
+            return;
+        }
+        if force {
+            self.fork_jira_clear_pause();
+        }
+        let now = unix_now();
+        if !rail_needs_refresh(
+            self.fork_jira.rail_last_attempt,
+            now,
+            self.fork_jira.paused_until,
+            force,
+        ) {
+            return;
+        }
+        self.fork_jira.rail_last_attempt = Some(now);
+        self.fork_jira.rail_refreshing = true;
+        let jql = self.fork_jira.settings.jql.clone();
+        let asked = SearchAsked {
+            site: conn.site.clone(),
+            email: conn.email.clone(),
+            jql: jql.clone(),
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || jira_search(&conn.site, &conn, &jql)).await;
+            let _ = this.update(cx, |app, cx| {
+                app.fork_jira.rail_refreshing = false;
+                if !app.fork_jira.still_asks(&asked) {
+                    app.fork_jira_refresh_rail_if_open(cx);
+                    cx.notify();
+                    return;
+                }
+                let now = unix_now();
+                match result {
+                    Ok(issues) => {
+                        app.fork_jira.rail_error = None;
+                        app.fork_jira.cache.issues = issues;
+                        app.fork_jira.cache.fetched_at = Some(now);
+                        app.fork_jira_persist_cache(cx);
+                    }
+                    Err(error) => {
+                        if let Some(until) = pause_until_after(&error, now) {
+                            app.fork_jira.paused_until = Some(until);
+                        }
+                        app.fork_jira.rail_error = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fork_jira_persist_ui(&self, cx: &mut Context<Self>) {
+        let Some(path) = self.fork_jira.ui_path.clone() else {
+            return;
+        };
+        let ui = ForkUi {
+            jira_rail_open: self.fork_jira.rail_open,
+        };
+        let snapshot = FileSnapshot::issue(path, ui.encode(), &self.fork_jira.ui_order);
+        cx.background_spawn(smol::unblock(move || {
+            if let Err(error) = snapshot.write() {
+                log::warn!("paneflow-fork: cannot write the fork UI state: {error}");
+            }
+        }))
+        .detach();
     }
 
     pub(crate) fn fork_jira_detail_arrived(&mut self, key: &JiraKey, cx: &mut Context<Self>) {
@@ -628,7 +766,6 @@ impl PaneFlowApp {
                 let now = unix_now();
                 match result {
                     Ok(issue) => {
-                        app.fork_jira.last_error = None;
                         app.fork_jira.detail_failed_at.remove(key.as_str());
                         app.fork_jira
                             .cache
@@ -643,7 +780,6 @@ impl PaneFlowApp {
                         if let Some(until) = pause_until_after(&error, now) {
                             app.fork_jira.paused_until = Some(until);
                         }
-                        app.fork_jira.last_error = Some(error.to_string());
                         cx.notify();
                     }
                 }
@@ -704,6 +840,7 @@ const DETAIL_FRESH_SECS: u64 = 300;
 const PAUSE_SECS: u64 = 300;
 const DETAIL_FETCHES_PER_TICK: usize = 4;
 const DETAIL_KEEP_SECS: u64 = 7 * 24 * 60 * 60;
+const RAIL_FRESH_SECS: u64 = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailLookup {
@@ -798,6 +935,41 @@ fn prune_details(
         live.contains(key) || now.saturating_sub(detail.at) < DETAIL_KEEP_SECS
     });
     failed_at.retain(|_, at| now.saturating_sub(*at) < PAUSE_SECS);
+}
+
+pub(crate) fn rail_needs_refresh(
+    last_attempt: Option<u64>,
+    now: u64,
+    paused_until: Option<u64>,
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    if paused_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    last_attempt.is_none_or(|at| now.saturating_sub(at) >= RAIL_FRESH_SECS)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ForkUi {
+    jira_rail_open: bool,
+}
+
+impl ForkUi {
+    fn encode(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    fn decode(text: &str) -> ForkUi {
+        serde_json::from_str(text).unwrap_or_default()
+    }
+}
+
+fn ui_path_in(home: &Path) -> PathBuf {
+    home.join("fork").join("ui.json")
 }
 
 #[cfg(test)]
@@ -1217,5 +1389,58 @@ mod tests {
         let kept: Vec<&str> = cache.details.keys().map(String::as_str).collect();
         assert_eq!(kept, ["CXM-1", "CXM-3"]);
         assert!(failed.is_empty());
+    }
+
+    #[test]
+    fn the_rail_refreshes_when_forced_unfetched_or_older_than_five_minutes() {
+        assert!(rail_needs_refresh(None, 1_000, None, false));
+        assert!(!rail_needs_refresh(Some(1_000), 1_000, None, false));
+        assert!(!rail_needs_refresh(Some(1_000), 1_299, None, false));
+        assert!(rail_needs_refresh(Some(1_000), 1_300, None, false));
+        assert!(rail_needs_refresh(Some(1_000), 9_999, None, false));
+        assert!(rail_needs_refresh(Some(1_000), 1_001, None, true));
+        assert!(rail_needs_refresh(Some(1_000), 1_000, None, true));
+    }
+
+    #[test]
+    fn an_unauthorized_refresh_waits_for_the_next_tick() {
+        let at = 1_000;
+        let paused = pause_until_after(&JiraError::Unauthorized, at);
+        assert_eq!(paused, Some(at + 300));
+        for later in [at + 30, at + 299] {
+            assert!(
+                !rail_needs_refresh(Some(at), later, paused, false),
+                "{later}"
+            );
+            assert!(!rail_needs_refresh(None, later, paused, false), "{later}");
+            assert!(rail_needs_refresh(Some(at), later, paused, true), "{later}");
+        }
+        assert!(rail_needs_refresh(Some(at), at + 300, paused, false));
+        assert!(rail_needs_refresh(Some(at), at + 300, paused, true));
+    }
+
+    #[test]
+    fn ui_state_round_trips() {
+        for open in [true, false] {
+            let ui = ForkUi {
+                jira_rail_open: open,
+            };
+            assert_eq!(ForkUi::decode(&ui.encode()), ui);
+        }
+        let written: serde_json::Value = serde_json::from_str(
+            &ForkUi {
+                jira_rail_open: true,
+            }
+            .encode(),
+        )
+        .expect("json");
+        assert_eq!(written, serde_json::json!({"jira_rail_open": true}));
+        assert_eq!(ForkUi::decode("not json"), ForkUi::default());
+        assert_eq!(ForkUi::decode("{}"), ForkUi::default());
+        assert!(!ForkUi::default().jira_rail_open);
+        assert_eq!(
+            ui_path_in(Path::new("home")),
+            Path::new("home").join("fork").join("ui.json")
+        );
     }
 }

@@ -1028,6 +1028,14 @@ pub(crate) const COMMANDS: &[Command] = &[
         kind: Kind::Action("toggle_files_sidebar"),
     },
     Command {
+        label: "Toggle Jira issues",
+        icon: Some("icons/palette/list-tree.svg"),
+        keywords: "jira issues tickets",
+        needs: Needs::Workspace,
+        section: Section::Sidebar,
+        kind: Kind::Action("toggle_fork_jira_rail"),
+    },
+    Command {
         label: "Toggle the Changes dock",
         icon: Some("icons/palette/layout-two-column.svg"),
         keywords: "diff git review panel right",

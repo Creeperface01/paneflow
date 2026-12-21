@@ -605,6 +605,13 @@ pub(super) const ACTIONS: &[ActionMeta] = &[
         group: ShortcutGroup::Diff,
     },
     ActionMeta {
+        name: "toggle_fork_jira_rail",
+        factory: || Box::new(crate::ToggleForkJiraRail),
+        context: "",
+        description: "Toggle Jira issues rail",
+        group: ShortcutGroup::Agents,
+    },
+    ActionMeta {
         name: "toggle_diff_dock",
         factory: || Box::new(crate::ToggleDiffDock),
         context: "",

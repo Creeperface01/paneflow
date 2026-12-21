@@ -208,12 +208,17 @@ impl Render for PaneFlowApp {
         let sessions_sidebar_opacity = (sessions_sidebar_width
             / crate::app::sessions_sidebar::SESSIONS_SIDEBAR_WIDTH.max(1.))
         .clamp(0., 1.);
-        let secondary_sidebar_open = sessions_sidebar_mounted;
+        let fork_rail_width = self.rendered_fork_jira_rail_width(window);
+        let fork_rail_mounted = self.fork_jira_rail_mounted();
+        let fork_rail_opacity = (fork_rail_width
+            / crate::app::fork_jira_rail::FORK_JIRA_RAIL_WIDTH.max(1.))
+        .clamp(0., 1.);
+        let secondary_sidebar_open = sessions_sidebar_mounted || fork_rail_mounted;
         let right_rail_width = if sessions_sidebar_mounted {
             sessions_sidebar_width
         } else {
             0.
-        };
+        } + fork_rail_width;
         let sidebar_ceiling = crate::app::sidebar::SidebarResize::ceiling_for(
             content_width,
             right_rail_width,
@@ -501,6 +506,7 @@ impl Render for PaneFlowApp {
             tb.workspace_name = ws_name;
             tb.sidebar_visible = self.primary_sidebar_visible;
             tb.diff_dock_open = diff_dock_toggle;
+            tb.fork_jira_open = Some(self.fork_jira.rail_open);
             tb.left_rail_width = title_bar_rail_width;
             tb.files_menu_open = self.title_bar_files_menu_open.is_some();
             tb.help_menu_open = self.title_bar_help_menu_open.is_some();
@@ -610,6 +616,7 @@ impl Render for PaneFlowApp {
             .on_action(cx.listener(Self::handle_start_self_update))
             .on_action(cx.listener(Self::handle_dismiss_update))
             .on_action(cx.listener(Self::handle_toggle_files_sidebar))
+            .on_action(cx.listener(Self::handle_toggle_fork_jira_rail))
             .on_action(cx.listener(Self::handle_focus_workspaces_sidebar))
             .on_action(cx.listener(Self::handle_toggle_diff_dock))
             .on_action(cx.listener(Self::handle_toggle_diff_dock_maximize))
@@ -664,7 +671,7 @@ impl Render for PaneFlowApp {
                                 .right_0()
                                 .top_0()
                                 .bottom_0()
-                                .w(px(sessions_sidebar_width))
+                                .w(px(right_rail_width))
                                 .bg(panel_corner_mask_bg),
                         )
                     })
@@ -828,6 +835,21 @@ impl Render for PaneFlowApp {
                                 .into_any_element(),
                         )
                     })
+                    .when(fork_rail_mounted, |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .h_full()
+                                .w(px(fork_rail_width))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .opacity(fork_rail_opacity)
+                                .pt(title_bar_h)
+                                .child(self.render_fork_jira_rail(window, cx))
+                                .into_any_element(),
+                        )
+                    })
                     .when(primary_sidebar_resizable, |row| {
                         row.child(self.render_primary_sidebar_resize_handle(
                             primary_sidebar_width,
@@ -875,16 +897,16 @@ impl Render for PaneFlowApp {
                         .opacity(primary_sidebar_opacity),
                 );
             }
-            if sessions_sidebar_mounted {
+            if secondary_sidebar_open {
                 app_content = app_content.child(
                     div()
                         .absolute()
                         .top(title_bar_h)
                         .bottom_0()
-                        .right(px(sessions_sidebar_width))
+                        .right(px(right_rail_width))
                         .w(px(1.))
                         .bg(ui.border)
-                        .opacity(sessions_sidebar_opacity),
+                        .opacity((sessions_sidebar_opacity + fork_rail_opacity).min(1.)),
                 );
             }
             if let Some(zone_x) = zone_x {

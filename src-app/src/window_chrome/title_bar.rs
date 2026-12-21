@@ -20,6 +20,7 @@ pub struct TitleBar {
     pub workspace_name: Option<String>,
     pub sidebar_visible: bool,
     pub diff_dock_open: Option<bool>,
+    pub fork_jira_open: Option<bool>,
     pub left_rail_width: f32,
     pub files_menu_open: bool,
     pub help_menu_open: bool,
@@ -199,6 +200,7 @@ impl TitleBar {
             workspace_name: None,
             sidebar_visible: true,
             diff_dock_open: None,
+            fork_jira_open: None,
             left_rail_width: SIDEBAR_WIDTH,
             files_menu_open: false,
             help_menu_open: false,
@@ -432,6 +434,61 @@ impl TitleBar {
 
         let update_pill = self.render_update_pill(ui);
 
+        let fork_jira_toggle = self.fork_jira_open.map(|open| {
+            let toggle_fork_jira_handle = cx.entity().downgrade();
+            let resting_bg = if open {
+                control_hover_bg
+            } else {
+                control_hover_bg.opacity(0.0)
+            };
+            let toggle = div()
+                .id("toggle-fork-jira")
+                .flex_none()
+                .size(TITLE_BAR_CONTROL_SIZE)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .animated_hover(move |style, delta| {
+                    style.bg(lerp_color(resting_bg, control_hover_bg, delta));
+                })
+                .accessible_control(gpui::accesskit::Role::Button, "Jira issues")
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(entity) = toggle_fork_jira_handle.upgrade() {
+                        entity.update(cx, |_this, cx| {
+                            cx.emit(TitleBarEvent::ToggleForkJira);
+                        });
+                    }
+                })
+                .child(
+                    svg()
+                        .size(px(14.))
+                        .path("icons/list-details.svg")
+                        .text_color(ui.muted),
+                );
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(TITLE_BAR_EDGE_INSET)
+                .child(toggle)
+                .when(self.diff_dock_open.is_some(), |trailing| {
+                    trailing.mr(TITLE_BAR_EDGE_INSET)
+                })
+                .when(
+                    self.diff_dock_open.is_none() && cfg!(target_os = "windows"),
+                    |trailing| {
+                        if right_controls_present {
+                            trailing.child(div().flex_none().w(px(1.)).h(px(16.)).bg(ui.border))
+                        } else {
+                            trailing.mr(TITLE_BAR_EDGE_INSET)
+                        }
+                    },
+                )
+        });
+
         let diff_dock_toggle = self.diff_dock_open.map(|open| {
             let toggle_diff_dock_handle = cx.entity().downgrade();
             let resting_bg = if open {
@@ -502,6 +559,7 @@ impl TitleBar {
             .child(position_probe(self.trailing_origin.clone()))
             .children(update_pill)
             .children(ipc_pill)
+            .children(fork_jira_toggle)
             .children(diff_dock_toggle)
             .children(right_controls)
             .into_any_element()
@@ -527,6 +585,7 @@ pub enum TitleBarEvent {
     CloseRequested,
     ToggleSidebar,
     ToggleDiffDock,
+    ToggleForkJira,
     ToggleFilesMenu {
         anchor: gpui::Point<gpui::Pixels>,
         was_open: bool,

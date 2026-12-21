@@ -94,6 +94,7 @@ actions!(
         InsertPath,
         ForkConversation,
         AcceptConversationNotice,
-        DismissConversationNotice
+        DismissConversationNotice,
+        ToggleForkJiraRail
     ]
 );
