@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gpui::{App, AppContext as _, Context, Entity};
@@ -386,8 +386,25 @@ fn field(
     cx.new(|cx| TextInput::new(initial, placeholder, cx).with_accessible_name(name))
 }
 
+static ENV_TOKEN: OnceLock<Option<Secret>> = OnceLock::new();
+
+pub(crate) unsafe fn take_env_token_before_threads() {
+    let _ = ENV_TOKEN.set(env_token_from(std::env::var(TOKEN_ENV).ok()));
+    unsafe {
+        std::env::remove_var(TOKEN_ENV);
+    }
+}
+
 fn env_token() -> Option<Secret> {
-    let value = std::env::var(TOKEN_ENV).ok()?;
+    captured_token(&ENV_TOKEN)
+}
+
+fn captured_token(cell: &OnceLock<Option<Secret>>) -> Option<Secret> {
+    cell.get().cloned().flatten()
+}
+
+fn env_token_from(value: Option<String>) -> Option<Secret> {
+    let value = value?;
     let token = value.trim();
     (!token.is_empty()).then(|| Secret(token.to_string()))
 }
@@ -1112,6 +1129,23 @@ mod tests {
         assert!(stored_token("other@b.c", b"tok".to_vec(), "a@b.c").is_none());
         assert!(stored_token("a@b.c", b"   ".to_vec(), "a@b.c").is_none());
         assert!(stored_token("a@b.c", vec![0xff, 0xfe], "a@b.c").is_none());
+    }
+
+    #[test]
+    fn the_env_token_is_read_from_the_value_captured_at_launch() {
+        let never_captured = OnceLock::new();
+        assert!(captured_token(&never_captured).is_none());
+        let captured = OnceLock::new();
+        assert!(
+            captured
+                .set(env_token_from(Some(" tok \n".to_string())))
+                .is_ok()
+        );
+        let token = captured_token(&captured).expect("token");
+        assert_eq!(token.expose(), "tok");
+        assert_eq!(format!("{token:?}"), "Secret(..)");
+        assert!(env_token_from(Some("   ".to_string())).is_none());
+        assert!(env_token_from(None).is_none());
     }
 
     #[test]

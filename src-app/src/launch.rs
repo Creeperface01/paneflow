@@ -288,6 +288,7 @@ pub(crate) fn run() {
     }
 
     unsafe { agents::parent_guard::scrub_claudecode_env_before_threads() };
+    unsafe { crate::app::fork_jira::take_env_token_before_threads() };
 
     let logger =
         desktop_logger(|| env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER));
