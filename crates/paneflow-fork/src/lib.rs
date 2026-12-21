@@ -4,6 +4,7 @@ pub mod jira;
 mod last_dots;
 mod links;
 mod state_files;
+mod text;
 pub mod transcript;
 mod watch;
 
@@ -18,6 +19,7 @@ pub use links::{
     LinkSource, LinkStore, LinkValue, PrUrl, jira_key_in_branch, links_path_in,
 };
 pub use state_files::{file_key, read_dot, state_dir, state_dir_from};
+pub use text::clean_line;
 pub use watch::{follow_state_dir, watch_state_dir};
 
 pub const UPDATES_DISABLED: bool = true;

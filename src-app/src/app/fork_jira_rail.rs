@@ -210,7 +210,10 @@ fn issue_row(
         .when_some(priority, |line, priority| {
             line.child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .overflow_x_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .text_size(LABEL_SM)
                     .text_color(ui.muted)
                     .child(priority.to_string()),

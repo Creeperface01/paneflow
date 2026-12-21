@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::links::JiraKey;
+use crate::text::clean_line;
 
 pub const DEFAULT_JQL: &str =
     "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
@@ -11,7 +12,9 @@ pub const DEFAULT_FIRST_MESSAGE: &str =
     "Work on Jira issue {key}: {summary}. Read it with your Jira tools first.";
 pub const TOKEN_ENV: &str = "PANEFLOW_JIRA_API_TOKEN";
 
-const SUMMARY_CAP: usize = 200;
+const MESSAGE_SUMMARY_CHARS: usize = 200;
+const SUMMARY_CHARS: usize = 255;
+const LABEL_CHARS: usize = 40;
 const CACHE_VERSION: u64 = 1;
 const CACHE_ISSUES_CAP: usize = 500;
 const CACHE_DETAILS_CAP: usize = 1000;
@@ -91,7 +94,7 @@ pub fn first_message(template: &str, key: &JiraKey, summary: &str) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect();
-    let line: String = line.trim().chars().take(SUMMARY_CAP).collect();
+    let line: String = line.trim().chars().take(MESSAGE_SUMMARY_CHARS).collect();
     let mut out = String::with_capacity(template.len() + line.len());
     let mut rest = template;
     while let Some(at) = rest.find('{') {
@@ -141,6 +144,20 @@ pub struct JiraIssue {
     pub priority: Option<String>,
 }
 
+impl JiraIssue {
+    fn cleaned(self) -> JiraIssue {
+        JiraIssue {
+            summary: clean_line(&self.summary, SUMMARY_CHARS),
+            status: clean_line(&self.status, LABEL_CHARS),
+            priority: self
+                .priority
+                .map(|priority| clean_line(&priority, LABEL_CHARS))
+                .filter(|priority| !priority.is_empty()),
+            ..self
+        }
+    }
+}
+
 pub fn parse_search(body: &serde_json::Value) -> Vec<JiraIssue> {
     body.get("issues")
         .and_then(serde_json::Value::as_array)
@@ -160,7 +177,7 @@ pub fn parse_issue(body: &serde_json::Value) -> Option<JiraIssue> {
         }
         value.as_str().map(str::to_string)
     };
-    Some(JiraIssue {
+    let issue = JiraIssue {
         key,
         summary: text(&["summary"]).unwrap_or_default(),
         status: text(&["status", "name"]).unwrap_or_default(),
@@ -169,7 +186,8 @@ pub fn parse_issue(body: &serde_json::Value) -> Option<JiraIssue> {
                 StatusCategory::from_key(&key)
             }),
         priority: text(&["priority", "name"]),
-    })
+    };
+    Some(issue.cleaned())
 }
 
 pub fn browse_url(site: &str, key: &JiraKey) -> String {
@@ -229,6 +247,7 @@ impl JiraCache {
             .into_iter()
             .flatten()
             .filter_map(|item| serde_json::from_value::<JiraIssue>(item.clone()).ok())
+            .map(JiraIssue::cleaned)
             .take(CACHE_ISSUES_CAP)
             .collect();
         let mut details: Vec<(String, CachedDetail)> = root
@@ -239,6 +258,10 @@ impl JiraCache {
             .filter_map(|(raw, item)| {
                 let key = JiraKey::parse(raw).filter(|key| key.as_str() == raw)?;
                 let detail = serde_json::from_value::<CachedDetail>(item.clone()).ok()?;
+                let detail = CachedDetail {
+                    issue: detail.issue.map(JiraIssue::cleaned),
+                    ..detail
+                };
                 Some((key.as_str().to_string(), detail))
             })
             .collect();
@@ -435,6 +458,46 @@ mod tests {
             StatusCategory::Unknown
         );
         assert_eq!(parse_issue(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn jira_text_is_cleaned_and_capped_before_it_is_stored() {
+        let dirty = serde_json::json!({"key": "CXMDEV-7", "fields": {
+            "summary": " Fix\u{202e} the\u{200d} deploy\nnow\u{0}! ",
+            "status": {"name": "In\tReview\r\n", "statusCategory": {"key": "indeterminate"}},
+            "priority": {"name": "P".repeat(60)}
+        }});
+        let parsed = parse_issue(&dirty).expect("issue");
+        assert_eq!(parsed.summary, "Fix the deploy now!");
+        assert_eq!(parsed.status, "In Review");
+        assert_eq!(parsed.priority, Some("P".repeat(40)));
+        let long = serde_json::json!({"key": "CXMDEV-8", "fields": {
+            "summary": "s".repeat(300),
+            "status": {"name": "x".repeat(50)},
+            "priority": {"name": "\u{200b}\u{7}"}
+        }});
+        let parsed = parse_issue(&long).expect("issue");
+        assert_eq!(parsed.summary.chars().count(), 255);
+        assert_eq!(parsed.status.chars().count(), 40);
+        assert_eq!(parsed.priority, None);
+    }
+
+    #[test]
+    fn an_old_cache_with_dirty_text_decodes_clean() {
+        let text = serde_json::json!({"version": CACHE_VERSION, "fetched_at": 1, "issues": [
+            {"key": "CXMDEV-1", "summary": "a\u{202e}b\nc", "status": "S\u{0}",
+             "category": "done", "priority": "\u{200b}High"}
+        ], "details": {"CXMDEV-2": {"at": 3, "issue": {"key": "CXMDEV-2",
+            "summary": "x\u{2066}y", "status": "s".repeat(50), "category": "done", "priority": null}}}})
+        .to_string();
+        let decoded = JiraCache::decode(&text);
+        let listed = &decoded.issues[0];
+        assert_eq!(listed.summary, "ab c");
+        assert_eq!(listed.status, "S");
+        assert_eq!(listed.priority.as_deref(), Some("High"));
+        let detail = decoded.details["CXMDEV-2"].issue.as_ref().expect("detail");
+        assert_eq!(detail.summary, "xy");
+        assert_eq!(detail.status, "s".repeat(40));
     }
 
     #[test]

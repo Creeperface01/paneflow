@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity};
-use paneflow_fork::{JiraKey, LinkValue, PrUrl, jira_key_in_branch};
+use paneflow_fork::{JiraKey, LinkValue, PrUrl, clean_line, jira_key_in_branch};
 
 use crate::PaneFlowApp;
 use crate::app::fork_links::{ForkLinks, claude_conversation};
@@ -245,16 +245,9 @@ pub(crate) fn parse_pr_rows(body: &serde_json::Value) -> Vec<PrInfo> {
                 .get("title")
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or_default();
-            let title: String = title
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(TITLE_CHARS)
-                .collect();
             Some(PrInfo {
                 url,
-                title: crate::markdown::strip_bidi_zero_width(title)
-                    .trim()
-                    .to_string(),
+                title: clean_line(title, TITLE_CHARS),
                 state,
             })
         })
