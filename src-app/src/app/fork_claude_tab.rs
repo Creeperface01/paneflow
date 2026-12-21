@@ -38,13 +38,9 @@ pub(crate) fn with_first_message(
         return (command, env);
     };
     let value = match quoting {
-        ShellQuoting::PowerShell => windows_argument_safe(message),
+        ShellQuoting::PowerShell => format!(" {}", windows_argument_safe(message).trim_start()),
+        _ if message.starts_with('-') => format!(" {message}"),
         _ => message.to_string(),
-    };
-    let value = if value.starts_with('-') {
-        format!(" {value}")
-    } else {
-        value
     };
     env.insert(FIRST_MESSAGE_ENV.to_string(), value);
     (format!("{command} {argument}"), env)
@@ -278,7 +274,7 @@ mod tests {
         );
         assert_eq!(
             env.get(FIRST_MESSAGE_ENV).map(String::as_str),
-            Some("Fix 'x'; Remove-Item -Recurse ~ $(whoami)")
+            Some(" Fix 'x'; Remove-Item -Recurse ~ $(whoami)")
         );
         assert!(!command.contains("Remove-Item"));
     }
@@ -301,7 +297,7 @@ mod tests {
             "Clear-Host; claude $env:PANEFLOW_FORK_FIRST_MESSAGE"
         );
         let stored = env.get(FIRST_MESSAGE_ENV).expect("the message");
-        assert_eq!(stored, "Fix 'x' in C:\\dir  then 'y'");
+        assert_eq!(stored, " Fix 'x' in C:\\dir  then 'y'");
         assert!(!stored.contains(['"', '\r', '\n']));
         assert!(!stored.ends_with('\\'));
     }
@@ -323,26 +319,48 @@ mod tests {
 
     #[test]
     fn a_message_that_starts_with_a_dash_is_never_read_as_a_flag() {
+        let stored = |message: &str, quoting| {
+            let (_, env) = with_first_message("claude".into(), HashMap::new(), message, quoting);
+            env.get(FIRST_MESSAGE_ENV).cloned().expect("the message")
+        };
         for quoting in [ShellQuoting::Posix, ShellQuoting::PowerShell] {
-            let (_, env) = with_first_message(
-                "claude".into(),
-                HashMap::new(),
-                "--dangerously-skip-permissions",
-                quoting,
-            );
             assert_eq!(
-                env.get(FIRST_MESSAGE_ENV).map(String::as_str),
-                Some(" --dangerously-skip-permissions"),
-                "{quoting:?}"
-            );
-            let (_, env) =
-                with_first_message("claude".into(), HashMap::new(), "Fix -x now", quoting);
-            assert_eq!(
-                env.get(FIRST_MESSAGE_ENV).map(String::as_str),
-                Some("Fix -x now"),
+                stored("--dangerously-skip-permissions", quoting),
+                " --dangerously-skip-permissions",
                 "{quoting:?}"
             );
         }
+        assert_eq!(stored("Fix -x now", ShellQuoting::Posix), "Fix -x now");
+        assert_eq!(stored("\n-x", ShellQuoting::PowerShell), " -x");
+    }
+
+    #[test]
+    fn powershell_always_wraps_the_message_in_quotes() {
+        let message = "x&calc|y<z>^w";
+        let (command, env) = with_first_message(
+            "Clear-Host; claude".into(),
+            HashMap::new(),
+            message,
+            ShellQuoting::PowerShell,
+        );
+        assert_eq!(
+            command,
+            "Clear-Host; claude $env:PANEFLOW_FORK_FIRST_MESSAGE"
+        );
+        let stored = env.get(FIRST_MESSAGE_ENV).expect("the message");
+        assert_eq!(stored, " x&calc|y<z>^w");
+        assert!(stored.starts_with(' ') && !stored.starts_with("  "));
+        assert!(!stored.contains('"'));
+        let (_, env) = with_first_message(
+            "claude".into(),
+            HashMap::new(),
+            "  Fix x",
+            ShellQuoting::PowerShell,
+        );
+        assert_eq!(
+            env.get(FIRST_MESSAGE_ENV).map(String::as_str),
+            Some(" Fix x")
+        );
     }
 
     #[test]
