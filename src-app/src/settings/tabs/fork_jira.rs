@@ -44,6 +44,15 @@ const IGNORED_ENV_TOKEN: &str =
     "PANEFLOW_JIRA_API_TOKEN is ignored: set PANEFLOW_JIRA_SITE to this site to use it.";
 const USING_ENV_TOKEN: &str = "Using PANEFLOW_JIRA_API_TOKEN from the environment.";
 
+fn ignored_env_token_notice(saved_site: Option<&str>) -> String {
+    match saved_site {
+        Some(site) => {
+            format!("PANEFLOW_JIRA_API_TOKEN is ignored: set PANEFLOW_JIRA_SITE={site} to use it.")
+        }
+        None => IGNORED_ENV_TOKEN.to_string(),
+    }
+}
+
 impl PaneFlowApp {
     pub(crate) fn render_fork_jira_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let ui = crate::theme::ui_colors();
@@ -108,7 +117,9 @@ impl PaneFlowApp {
                 div()
                     .text_size(LABEL_SM)
                     .text_color(ui.muted)
-                    .child(IGNORED_ENV_TOKEN),
+                    .child(ignored_env_token_notice(
+                        self.fork_jira.settings.valid_site(),
+                    )),
             )
             .child(controls)
             .into_any_element()
@@ -246,5 +257,26 @@ impl PaneFlowApp {
                     .child(save),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_ignored_token_notice_names_the_saved_site() {
+        assert_eq!(
+            ignored_env_token_notice(Some("https://cxm.atlassian.net")),
+            "PANEFLOW_JIRA_API_TOKEN is ignored: set PANEFLOW_JIRA_SITE=https://cxm.atlassian.net to use it."
+        );
+    }
+
+    #[test]
+    fn the_ignored_token_notice_without_a_saved_site_stays_general() {
+        assert_eq!(
+            ignored_env_token_notice(None),
+            "PANEFLOW_JIRA_API_TOKEN is ignored: set PANEFLOW_JIRA_SITE to this site to use it."
+        );
     }
 }

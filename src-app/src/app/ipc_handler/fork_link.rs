@@ -43,7 +43,10 @@ pub(super) fn link_request(
             ))
         })?,
         "pr" => PrUrl::parse(raw).map(LinkValue::Pr).ok_or_else(|| {
-            JsonRpcError::invalid_params(format!("not a GitHub pull request URL: {}", echoed(raw)))
+            JsonRpcError::invalid_params(format!(
+                "not a pull request on github.com or a host gh is logged into: {}",
+                echoed(raw)
+            ))
         })?,
         _ => {
             return Err(JsonRpcError::invalid_params(
@@ -215,7 +218,7 @@ mod tests {
         );
         assert_eq!(
             message(link_request(&request("s", "pr", "https://github.com/o/r")).unwrap_err()),
-            "not a GitHub pull request URL: https://github.com/o/r"
+            "not a pull request on github.com or a host gh is logged into: https://github.com/o/r"
         );
         let long = "x".repeat(200);
         assert_eq!(

@@ -713,8 +713,10 @@ mod tests {
 
     #[test]
     fn a_refused_link_is_a_tool_error_carrying_the_app_message() {
-        let transport =
-            FakeTransport::new().with_err("fork.link", "not a GitHub pull request URL: x");
+        let transport = FakeTransport::new().with_err(
+            "fork.link",
+            "not a pull request on github.com or a host gh is logged into: x",
+        );
         let bridge = link_bridge(&transport, Some("0a9e5266"));
         let result = call(
             &json!({"name": "link_pull_request", "arguments": {"url": "x"}}),
@@ -724,7 +726,7 @@ mod tests {
         assert!(result["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("not a GitHub pull request URL: x"));
+            .contains("not a pull request on github.com or a host gh is logged into: x"));
     }
 
     #[test]
