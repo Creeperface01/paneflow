@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::links::JiraKey;
-use crate::text::clean_line;
+use crate::text::{clean_line, is_invisible, strip_hidden};
 
 pub const DEFAULT_JQL: &str =
     "assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC";
@@ -92,7 +92,7 @@ pub fn first_message(template: &str, key: &JiraKey, summary: &str) -> String {
         .next()
         .unwrap_or_default()
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_invisible(c))
         .collect();
     let line: String = line.trim().chars().take(MESSAGE_SUMMARY_CHARS).collect();
     let mut out = String::with_capacity(template.len() + line.len());
@@ -112,7 +112,7 @@ pub fn first_message(template: &str, key: &JiraKey, summary: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    strip_hidden(&out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -409,6 +409,18 @@ mod tests {
         assert_eq!(
             first_message("{summary}", &key("A1-1"), "a\u{7}b\u{1b}[31m"),
             "ab[31m"
+        );
+    }
+
+    #[test]
+    fn first_message_strips_hidden_text_from_summary_and_template() {
+        assert_eq!(
+            first_message(
+                "Work on {key}\u{200B}: {summary}",
+                &key("ABC-1"),
+                "Fix\u{E0041} login\u{00AD}"
+            ),
+            "Work on ABC-1: Fix login"
         );
     }
 
