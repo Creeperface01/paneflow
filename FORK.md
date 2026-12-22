@@ -200,7 +200,7 @@ Ask Jan first, then do it together.
 5. Open it. Each Claude conversation resumes when its tab is opened, and one that was waiting at the quit shows its remembered badge until then. The very first start shows ⚪ Idle for every waiting tab, because the previous worker saved no last dots.
 6. Note the date, base tag and commit below.
 
-Installed on: 2026-12-22, base tag v0.20.0, commit bfc17c14 (Jira issues and pull requests), built with runtime_shaders, followed by `paneflow integrations install claude-code` for the link tools and the `paneflow-links` skill. The previous build, commit 786940a2 (resume-on-open and badges), is kept at `~/Applications/PaneFlow-fork-previous.app`.
+Installed on: 2026-12-22, base tag v0.20.0, commit 1d434601 (Jira issues and pull requests hardening), built with runtime_shaders; the MCP helper and the `paneflow-links` skill did not change, so no integration reinstall. The previous build, commit bfc17c14 (Jira issues and pull requests), is kept at `~/Applications/PaneFlow-fork-previous.app`.
 
 ## Rebase onto a new release
 
