@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,41 @@ fn valid_key(key: &str) -> bool {
         && number.chars().all(|c| c.is_ascii_digit())
 }
 
+pub const GITHUB_HOST: &str = "github.com";
+
+static TRUSTED_PR_HOSTS: OnceLock<Vec<String>> = OnceLock::new();
+
+pub fn trust_pr_hosts(hosts: Vec<String>) {
+    let _ = TRUSTED_PR_HOSTS.set(hosts);
+}
+
+fn valid_host(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+pub fn gh_config_hosts(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| !line.starts_with(|c: char| c.is_whitespace() || c == '#' || c == '-'))
+        .filter_map(|line| {
+            let (key, after) = line.split_once(':')?;
+            let after = after.trim();
+            if !after.is_empty() && !after.starts_with('#') {
+                return None;
+            }
+            let key = key.trim_end();
+            let key = key
+                .strip_prefix('"')
+                .and_then(|k| k.strip_suffix('"'))
+                .or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\'')))
+                .unwrap_or(key);
+            valid_host(key).then(|| key.to_ascii_lowercase())
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PrUrl {
@@ -78,6 +114,14 @@ pub struct PrUrl {
 
 impl PrUrl {
     pub fn parse(raw: &str) -> Option<PrUrl> {
+        let trusted = TRUSTED_PR_HOSTS
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        PrUrl::parse_with_hosts(raw, trusted)
+    }
+
+    pub fn parse_with_hosts(raw: &str, trusted: &[String]) -> Option<PrUrl> {
         let trimmed = raw.trim();
         let scheme = trimmed.get(..8)?;
         if !scheme.eq_ignore_ascii_case("https://") {
@@ -85,11 +129,11 @@ impl PrUrl {
         }
         let rest = &trimmed[8..];
         let (host, path) = rest.split_once('/')?;
-        if host.is_empty()
-            || !host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
-        {
+        if !valid_host(host) {
+            return None;
+        }
+        let host = host.to_ascii_lowercase();
+        if host != GITHUB_HOST && !trusted.contains(&host) {
             return None;
         }
         let path = path.split(['?', '#']).next().unwrap_or_default();
@@ -111,7 +155,7 @@ impl PrUrl {
             return None;
         }
         Some(PrUrl {
-            host: host.to_ascii_lowercase(),
+            host,
             owner: owner.to_ascii_lowercase(),
             repo: repo.to_ascii_lowercase(),
             number,
@@ -629,6 +673,37 @@ mod tests {
             {"value":{"jira":"CXMDEV-5"},"source":"claude"}],"dismissed":[{"pr":"http://x"}],"folder":null}}}"#;
         let decoded = LinkStore::decode(mixed);
         assert_eq!(decoded.get("c").expect("c").jira_keys().len(), 1);
+    }
+
+    #[test]
+    fn only_trusted_hosts_parse() {
+        assert!(PrUrl::parse_with_hosts("https://github.com/o/r/pull/1", &[]).is_some());
+        assert!(PrUrl::parse_with_hosts("https://evil.example/o/r/pull/1", &[]).is_none());
+        let trusted = vec!["ghe.corp.example".to_string()];
+        let parsed = PrUrl::parse_with_hosts("https://GHE.Corp.example/o/r/pull/1", &trusted)
+            .expect("trusted host");
+        assert_eq!(parsed.url(), "https://ghe.corp.example/o/r/pull/1");
+    }
+
+    #[test]
+    fn gh_config_hosts_reads_top_level_keys() {
+        let text = "github.com:\n    users:\n        x:\n    user: x\n\"ghe.corp.example\":\n# note\n- bad\nbad host:\n";
+        assert_eq!(
+            gh_config_hosts(text),
+            vec!["github.com", "ghe.corp.example"]
+        );
+    }
+
+    #[test]
+    fn a_saved_link_on_an_untrusted_host_is_dropped_alone() {
+        let saved = r#"{"version":1,"conversations":{"c":{"links":[
+            {"value":{"pr":"https://github.com/o/r/pull/1"},"source":"claude"},
+            {"value":{"pr":"https://evil.example/o/r/pull/2"},"source":"claude"},
+            {"value":{"jira":"CXMDEV-5"},"source":"claude"}],"dismissed":[],"folder":null}}}"#;
+        let decoded = LinkStore::decode(saved);
+        let held = decoded.get("c").expect("c");
+        assert_eq!(held.pull_requests().len(), 1);
+        assert_eq!(held.jira_keys().len(), 1);
     }
 
     #[test]

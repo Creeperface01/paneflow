@@ -1,9 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Entity};
-use paneflow_fork::{JiraKey, LinkValue, PrUrl, clean_line, jira_key_in_branch};
+use paneflow_fork::{
+    JiraKey, LinkValue, PrUrl, clean_line, gh_config_hosts, jira_key_in_branch, trust_pr_hosts,
+};
 
 use crate::PaneFlowApp;
 use crate::app::fork_links::{ForkLinks, claude_conversation};
@@ -654,6 +658,54 @@ fn holds_surface(ws: &Workspace, surface: u64, cx: &gpui::App) -> bool {
     })
 }
 
+const GH_HOSTS_READ_CAP: u64 = 64 * 1024;
+
+fn gh_hosts_path(
+    var: impl Fn(&str) -> Option<OsString>,
+    home: Option<PathBuf>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let set = |name: &str| var(name).filter(|value| !value.is_empty());
+    if let Some(dir) = set("GH_CONFIG_DIR") {
+        return Some(PathBuf::from(dir).join("hosts.yml"));
+    }
+    if let Some(dir) = set("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(dir).join("gh").join("hosts.yml"));
+    }
+    if windows && let Some(dir) = set("AppData") {
+        return Some(PathBuf::from(dir).join("GitHub CLI").join("hosts.yml"));
+    }
+    home.map(|home| home.join(".config").join("gh").join("hosts.yml"))
+}
+
+fn read_gh_hosts_file(path: &Path) -> Option<String> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(GH_HOSTS_READ_CAP)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
+
+pub(crate) fn trust_gh_hosts_at_launch() {
+    let mut hosts = gh_hosts_path(
+        |name| std::env::var_os(name),
+        dirs::home_dir(),
+        cfg!(windows),
+    )
+    .and_then(|path| read_gh_hosts_file(&path))
+    .map(|text| gh_config_hosts(&text))
+    .unwrap_or_default();
+    if let Some(host) = std::env::var("GH_HOST")
+        .ok()
+        .and_then(|host| gh_config_hosts(&format!("{host}:")).pop())
+    {
+        hosts.push(host);
+    }
+    trust_pr_hosts(hosts);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +719,45 @@ mod tests {
 
     fn pr_url(number: u64) -> PrUrl {
         PrUrl::parse(&format!("https://github.com/o/r/pull/{number}")).expect("pr")
+    }
+
+    #[test]
+    fn gh_hosts_path_follows_gh_order() {
+        let home = Some(PathBuf::from("/h"));
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        assert_eq!(
+            gh_hosts_path(
+                vars(&[("GH_CONFIG_DIR", "/c"), ("XDG_CONFIG_HOME", "/x")]),
+                home.clone(),
+                false
+            ),
+            Some(PathBuf::from("/c").join("hosts.yml"))
+        );
+        assert_eq!(
+            gh_hosts_path(vars(&[("XDG_CONFIG_HOME", "/x")]), home.clone(), false),
+            Some(PathBuf::from("/x").join("gh").join("hosts.yml"))
+        );
+        assert_eq!(
+            gh_hosts_path(vars(&[("AppData", "/a")]), home.clone(), true),
+            Some(PathBuf::from("/a").join("GitHub CLI").join("hosts.yml"))
+        );
+        assert_eq!(
+            gh_hosts_path(vars(&[("AppData", "/a")]), home.clone(), false),
+            Some(
+                PathBuf::from("/h")
+                    .join(".config")
+                    .join("gh")
+                    .join("hosts.yml")
+            )
+        );
+        assert_eq!(gh_hosts_path(vars(&[]), None, false), None);
     }
 
     #[test]

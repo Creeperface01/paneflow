@@ -15,8 +15,9 @@ pub use last_dots::{
     spawn_last_dots_writer, write_last_dots,
 };
 pub use links::{
-    ConversationLinks, DISMISSED_CAP, JiraKey, LINKS_CAP, LINKS_PER_CONVERSATION_CAP, Link,
-    LinkSource, LinkStore, LinkValue, PrUrl, jira_key_in_branch, links_path_in,
+    ConversationLinks, DISMISSED_CAP, GITHUB_HOST, JiraKey, LINKS_CAP, LINKS_PER_CONVERSATION_CAP,
+    Link, LinkSource, LinkStore, LinkValue, PrUrl, gh_config_hosts, jira_key_in_branch,
+    links_path_in, trust_pr_hosts,
 };
 pub use state_files::{file_key, read_dot, state_dir, state_dir_from};
 pub use text::clean_line;
