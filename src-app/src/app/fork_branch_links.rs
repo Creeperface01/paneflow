@@ -20,6 +20,7 @@ const GIT_STDOUT_CAP: u64 = 4096;
 const GH_DEADLINE: Duration = Duration::from_secs(15);
 const GH_STDOUT_CAP: u64 = 256 * 1024;
 const GH_FIELDS: &str = "number,title,state,isDraft,url";
+const LIST_FIELDS: &str = "number,title,state,isDraft,url,isCrossRepository,headRepositoryOwner";
 const BRANCH_PR_LIMIT: &str = "20";
 const PR_INFO_TTL: Duration = Duration::from_secs(300);
 const GH_BACKOFF: Duration = Duration::from_secs(600);
@@ -261,6 +262,65 @@ pub(crate) fn parse_pr_rows(body: &serde_json::Value) -> Vec<PrInfo> {
         .collect()
 }
 
+pub(crate) fn remote_owner(url: &str) -> Option<String> {
+    let url = url.trim();
+    let path = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+                return None;
+            }
+            rest.split_once('/')?.1
+        }
+        None => {
+            let (host, path) = url.split_once(':')?;
+            let drive_letter = host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic());
+            if host.is_empty() || host.contains(['/', '\\']) || drive_letter {
+                return None;
+            }
+            path
+        }
+    };
+    let (owner, repo) = path.trim_start_matches('/').split_once('/')?;
+    (!owner.is_empty() && !repo.is_empty()).then(|| owner.to_lowercase())
+}
+
+pub(crate) fn own_branch_rows(
+    body: &serde_json::Value,
+    push_owner: Option<&str>,
+) -> serde_json::Value {
+    let rows = body.as_array().map_or(&[][..], Vec::as_slice);
+    serde_json::Value::Array(
+        rows.iter()
+            .filter(|row| match push_owner {
+                Some(owner) => row
+                    .get("headRepositoryOwner")
+                    .and_then(|head| head.get("login"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|login| login.eq_ignore_ascii_case(owner)),
+                None => {
+                    row.get("isCrossRepository")
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false)
+                }
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+fn push_owner(checkout: &Path, branch: &str) -> Option<String> {
+    let remote = [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+        format!("branch.{branch}.remote"),
+    ]
+    .iter()
+    .find_map(|key| git_text(checkout, &["config", "--get", key]))
+    .unwrap_or_else(|| "origin".to_string());
+    let url = git_text(checkout, &["remote", "get-url", "--push", &remote])?;
+    remote_owner(&url)
+}
+
 fn gh_command(space_env: &[(String, String)]) -> std::process::Command {
     let mut cmd = std::process::Command::new("gh");
     cmd.env("GH_PAGER", "")
@@ -283,7 +343,7 @@ fn branch_command(
         "--state",
         "all",
         "--json",
-        GH_FIELDS,
+        LIST_FIELDS,
         "--limit",
         BRANCH_PR_LIMIT,
     ]);
@@ -311,7 +371,9 @@ fn branch_pull_requests(
     branch: &str,
     space_env: &[(String, String)],
 ) -> Result<Vec<PrInfo>, GhError> {
-    run_gh(branch_command(checkout, branch, space_env)).map(|body| parse_pr_rows(&body))
+    let owner = push_owner(checkout, branch);
+    run_gh(branch_command(checkout, branch, space_env))
+        .map(|body| parse_pr_rows(&own_branch_rows(&body, owner.as_deref())))
 }
 
 fn pull_request_info(
@@ -959,7 +1021,7 @@ mod tests {
                 "--state",
                 "all",
                 "--json",
-                "number,title,state,isDraft,url",
+                "number,title,state,isDraft,url,isCrossRepository,headRepositoryOwner",
                 "--limit",
                 "20"
             ]
@@ -1252,5 +1314,59 @@ mod tests {
         let out = branch_values(branch, &list, &[], &[key("CXM-12")], None, |_| None);
         assert_eq!(out.values, vec![LinkValue::Jira(key("CXM-12"))]);
         assert_eq!(out.awaiting, Some(key("CXM-12")));
+    }
+
+    #[test]
+    fn remote_owner_reads_every_url_form() {
+        for (url, owner) in [
+            (
+                "https://github.com/Creeperface01/paneflow.git",
+                "creeperface01",
+            ),
+            ("https://user@github.com:443/Owner/repo", "owner"),
+            ("ssh://git@github.com:22/Owner/repo.git", "owner"),
+            ("git@github.com:Owner/repo.git", "owner"),
+            ("git://github.com/Owner/repo", "owner"),
+        ] {
+            assert_eq!(remote_owner(url).as_deref(), Some(owner), "{url}");
+        }
+        for url in [
+            "/srv/repo.git",
+            "file:///srv/repo",
+            "repo",
+            "C:/repo",
+            "C:\\repo",
+        ] {
+            assert_eq!(remote_owner(url), None, "{url}");
+        }
+    }
+
+    fn owner_rows() -> serde_json::Value {
+        serde_json::json!([
+            {"number": 1, "isCrossRepository": true, "headRepositoryOwner": {"login": "jan"}},
+            {"number": 2, "isCrossRepository": true, "headRepositoryOwner": {"login": "stranger"}},
+            {"number": 3, "isCrossRepository": false, "headRepositoryOwner": {"login": "upstream"}}
+        ])
+    }
+
+    fn numbers(rows: &serde_json::Value) -> Vec<i64> {
+        rows.as_array()
+            .expect("array")
+            .iter()
+            .filter_map(|row| row["number"].as_i64())
+            .collect()
+    }
+
+    #[test]
+    fn own_branch_rows_keeps_the_push_owners_rows() {
+        assert_eq!(numbers(&own_branch_rows(&owner_rows(), Some("Jan"))), [1]);
+        assert_eq!(numbers(&own_branch_rows(&owner_rows(), None)), [3]);
+    }
+
+    #[test]
+    fn a_row_without_owner_fields_is_dropped() {
+        let rows = serde_json::json!([{"number": 1}]);
+        assert!(numbers(&own_branch_rows(&rows, Some("jan"))).is_empty());
+        assert!(numbers(&own_branch_rows(&rows, None)).is_empty());
     }
 }
