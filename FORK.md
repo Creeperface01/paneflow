@@ -268,3 +268,5 @@ Rerun the failing crate alone once the load drops: `uptime` shows it.
 ## Troubleshooting
 
 If the dots are missing, check `TMPDIR` and `ZTS_STATE_DIR` in PaneFlow's environment. PaneFlow's worker and the Claude processes must see the same state folder.
+
+A Dock-launched macOS app does not see `GH_HOST`, `GH_CONFIG_DIR`, `XDG_CONFIG_HOME`, `PANEFLOW_JIRA_API_TOKEN` or `PANEFLOW_JIRA_SITE` exported only in a shell profile (the app adopts only `PATH` from the login shell): set them with `launchctl setenv` or launch PaneFlow from a terminal.
