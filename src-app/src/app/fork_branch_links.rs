@@ -1369,4 +1369,57 @@ mod tests {
         assert!(numbers(&own_branch_rows(&rows, Some("jan"))).is_empty());
         assert!(numbers(&own_branch_rows(&rows, None)).is_empty());
     }
+
+    #[test]
+    fn push_owner_follows_git_push_precedence() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = repo(&tmp);
+        for (remote, owner) in [
+            ("origin", "origin-owner"),
+            ("upstream", "branch-remote-owner"),
+            ("default", "push-default-owner"),
+            ("fork", "push-remote-owner"),
+        ] {
+            run(
+                &root,
+                &[
+                    "remote",
+                    "add",
+                    remote,
+                    &format!("https://github.com/{owner}/r.git"),
+                ],
+            );
+        }
+
+        assert_eq!(push_owner(&root, "x").as_deref(), Some("origin-owner"));
+        run(&root, &["config", "branch.x.remote", "upstream"]);
+        assert_eq!(
+            push_owner(&root, "x").as_deref(),
+            Some("branch-remote-owner")
+        );
+        run(&root, &["config", "remote.pushDefault", "default"]);
+        assert_eq!(
+            push_owner(&root, "x").as_deref(),
+            Some("push-default-owner")
+        );
+        run(&root, &["config", "branch.x.pushRemote", "fork"]);
+        assert_eq!(push_owner(&root, "x").as_deref(), Some("push-remote-owner"));
+        assert_eq!(
+            push_owner(&root, "y").as_deref(),
+            Some("push-default-owner")
+        );
+    }
+
+    #[test]
+    fn push_owner_without_a_remote_is_none() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = repo(&tmp);
+        assert_eq!(push_owner(&root, "x"), None);
+
+        run(
+            &root,
+            &["remote", "add", "upstream", "https://github.com/o/r.git"],
+        );
+        assert_eq!(push_owner(&root, "x"), None);
+    }
 }
