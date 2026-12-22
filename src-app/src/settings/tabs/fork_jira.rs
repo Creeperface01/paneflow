@@ -40,6 +40,8 @@ pub(crate) const JIRA_COPIES: &[&SettingCopy] =
 pub(crate) const JIRA_HEADERS: &[&str] = &["Jira"];
 
 const SAVED_IN_KEYCHAIN: &str = "Saved in the system keychain";
+const IGNORED_ENV_TOKEN: &str =
+    "PANEFLOW_JIRA_API_TOKEN is ignored: set PANEFLOW_JIRA_SITE to this site to use it.";
 const USING_ENV_TOKEN: &str = "Using PANEFLOW_JIRA_API_TOKEN from the environment.";
 
 impl PaneFlowApp {
@@ -89,6 +91,30 @@ impl PaneFlowApp {
     }
 
     fn render_fork_jira_token(
+        &self,
+        ui: crate::theme::UiColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let controls = self.render_fork_jira_token_controls(ui, cx);
+        if !self.fork_jira.env_token_ignored() {
+            return controls;
+        }
+        div()
+            .w(px(CONTROL_WIDTH))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_size(LABEL_SM)
+                    .text_color(ui.muted)
+                    .child(IGNORED_ENV_TOKEN),
+            )
+            .child(controls)
+            .into_any_element()
+    }
+
+    fn render_fork_jira_token_controls(
         &self,
         ui: crate::theme::UiColors,
         cx: &mut Context<Self>,

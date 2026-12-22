@@ -173,6 +173,7 @@ pub(crate) struct ForkJira {
     pub(crate) conn: Option<JiraConn>,
     pub(crate) token_source: TokenSource,
     env_token: Option<Secret>,
+    env_site: Option<String>,
     token_epoch: u64,
     token_pending: bool,
     pub(crate) cache: JiraCache,
@@ -240,6 +241,7 @@ impl ForkJira {
             conn: None,
             token_source: TokenSource::None,
             env_token: env_token(),
+            env_site: env_site(),
             token_epoch: 0,
             token_pending: false,
             cache,
@@ -271,11 +273,30 @@ impl ForkJira {
         jira
     }
 
+    fn bound_env_token(&self) -> Option<Secret> {
+        env_token_for_site(
+            self.env_token.as_ref(),
+            self.env_site.as_deref(),
+            self.settings.valid_site(),
+        )
+    }
+
+    fn connect_env_token(&mut self) -> bool {
+        let Some(token) = self.bound_env_token() else {
+            return false;
+        };
+        self.connect(Some(token), TokenSource::Env);
+        true
+    }
+
+    pub(crate) fn env_token_ignored(&self) -> bool {
+        self.env_token.is_some() && self.bound_env_token().is_none()
+    }
+
     fn begin_token_read(&mut self, cx: &mut Context<PaneFlowApp>) {
         self.token_epoch += 1;
         self.token_pending = false;
-        if let Some(token) = self.env_token.clone() {
-            self.connect(Some(token), TokenSource::Env);
+        if self.connect_env_token() {
             return;
         }
         self.connect(None, TokenSource::None);
@@ -386,10 +407,14 @@ fn field(
     cx.new(|cx| TextInput::new(initial, placeholder, cx).with_accessible_name(name))
 }
 
+pub(crate) const SITE_ENV: &str = "PANEFLOW_JIRA_SITE";
+
 static ENV_TOKEN: OnceLock<Option<Secret>> = OnceLock::new();
+static ENV_SITE: OnceLock<Option<String>> = OnceLock::new();
 
 pub(crate) unsafe fn take_env_token_before_threads() {
     let _ = ENV_TOKEN.set(env_token_from(std::env::var(TOKEN_ENV).ok()));
+    let _ = ENV_SITE.set(env_site_from(std::env::var(SITE_ENV).ok()));
     unsafe {
         std::env::remove_var(TOKEN_ENV);
     }
@@ -397,6 +422,23 @@ pub(crate) unsafe fn take_env_token_before_threads() {
 
 fn env_token() -> Option<Secret> {
     captured_token(&ENV_TOKEN)
+}
+
+fn env_site() -> Option<String> {
+    ENV_SITE.get().cloned().flatten()
+}
+
+fn env_site_from(value: Option<String>) -> Option<String> {
+    normalize_site(&value?)
+}
+
+fn env_token_for_site(
+    token: Option<&Secret>,
+    env_site: Option<&str>,
+    saved_site: Option<&str>,
+) -> Option<Secret> {
+    let token = token?;
+    (env_site? == saved_site?).then(|| token.clone())
 }
 
 fn captured_token(cell: &OnceLock<Option<Secret>>) -> Option<Secret> {
@@ -1151,6 +1193,102 @@ mod tests {
         assert!(stored_token("other@b.c", b"tok".to_vec(), "a@b.c").is_none());
         assert!(stored_token("a@b.c", b"   ".to_vec(), "a@b.c").is_none());
         assert!(stored_token("a@b.c", vec![0xff, 0xfe], "a@b.c").is_none());
+    }
+
+    #[test]
+    fn env_token_is_used_only_for_its_site() {
+        let token = Secret("tok".to_string());
+        let site = "https://a.atlassian.net";
+        let used = env_token_for_site(Some(&token), Some(site), Some(site)).expect("bound");
+        assert_eq!(used.expose(), "tok");
+        assert!(
+            env_token_for_site(Some(&token), Some(site), Some("https://b.atlassian.net")).is_none()
+        );
+        assert!(env_token_for_site(Some(&token), None, Some(site)).is_none());
+        assert!(env_token_for_site(Some(&token), Some(site), None).is_none());
+        assert!(env_token_for_site(None, Some(site), Some(site)).is_none());
+        assert_eq!(
+            env_site_from(Some(" HTTPS://A.Atlassian.net/x ".to_string())).as_deref(),
+            Some(site)
+        );
+        assert!(env_site_from(Some("http://a.atlassian.net".to_string())).is_none());
+        assert!(env_site_from(None).is_none());
+    }
+
+    fn bare_jira(
+        site: &str,
+        env_token: Option<Secret>,
+        env_site: Option<&str>,
+        cx: &mut gpui::TestAppContext,
+    ) -> ForkJira {
+        let input = |cx: &mut gpui::TestAppContext| cx.new(|cx| TextInput::new("", "", cx));
+        ForkJira {
+            settings: JiraSettings {
+                site: site.to_string(),
+                email: "a@b.c".to_string(),
+                ..JiraSettings::default()
+            },
+            settings_path: None,
+            settings_order: Arc::default(),
+            cache_path: None,
+            cache_order: Arc::default(),
+            inflight: HashSet::new(),
+            detail_failed_at: HashMap::new(),
+            paused_until: None,
+            conn: None,
+            token_source: TokenSource::None,
+            env_token,
+            env_site: env_site.map(str::to_string),
+            token_epoch: 0,
+            token_pending: false,
+            cache: JiraCache::default(),
+            ui_path: None,
+            ui_order: Arc::default(),
+            rail_open: false,
+            rail_animation: None,
+            rail_filter_input: input(cx),
+            rail_error: None,
+            rail_refreshing: false,
+            rail_last_attempt: None,
+            site_input: input(cx),
+            email_input: input(cx),
+            token_input: input(cx),
+            jql_input: input(cx),
+            first_message_input: input(cx),
+            settings_notice: None,
+            notice_is_error: false,
+            replacing_token: false,
+            testing: false,
+        }
+    }
+
+    #[gpui::test]
+    fn a_site_edit_moves_off_the_env_token(cx: &mut gpui::TestAppContext) {
+        let env_site = "https://a.atlassian.net";
+        let mut jira = bare_jira(
+            env_site,
+            Some(Secret(TOKEN.to_string())),
+            Some(env_site),
+            cx,
+        );
+        assert!(!jira.env_token_ignored());
+        assert!(jira.connect_env_token());
+        assert_eq!(jira.token_source, TokenSource::Env);
+        assert!(jira.conn.is_some());
+
+        jira.settings.site = "https://b.atlassian.net".to_string();
+        assert!(jira.env_token_ignored());
+        assert!(!jira.connect_env_token());
+        jira.connect(None, TokenSource::None);
+        assert_ne!(jira.token_source, TokenSource::Env);
+        assert!(jira.conn.is_none());
+        assert!(jira.env_token_ignored());
+
+        jira.settings.site = env_site.to_string();
+        assert!(!jira.env_token_ignored());
+        assert!(jira.connect_env_token());
+        assert_eq!(jira.token_source, TokenSource::Env);
+        assert_eq!(jira.conn.as_ref().map(|c| c.site.as_str()), Some(env_site));
     }
 
     #[test]
