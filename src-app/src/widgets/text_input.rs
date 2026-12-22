@@ -120,6 +120,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     accessible_name: Option<SharedString>,
+    masked: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -150,6 +151,7 @@ impl TextInput {
             content,
             placeholder: placeholder.into(),
             accessible_name: None,
+            masked: false,
             selected_range: cursor..cursor,
             selection_reversed: false,
             marked_range: None,
@@ -173,12 +175,25 @@ impl TextInput {
         self
     }
 
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
     pub fn accessible_name(&self) -> SharedString {
         accessible_field_name(self.accessible_name.as_ref(), &self.placeholder)
     }
 
     pub fn value(&self) -> String {
         self.content.to_string()
+    }
+
+    fn exposed_content(&self) -> SharedString {
+        if self.masked {
+            "*".repeat(self.content.len()).into()
+        } else {
+            self.content.clone()
+        }
     }
 
     pub fn set_value(&mut self, value: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -489,7 +504,7 @@ impl TextInput {
     }
 
     pub fn copy_selection(&self, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -497,7 +512,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &TextInputCut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -535,7 +550,9 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_left)
+        self.content.floor_char_boundary(
+            line.closest_index_for_x(position.x - bounds.left() + self.scroll_left),
+        )
     }
 
     fn select_to(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -686,7 +703,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        Some(self.exposed_content()[range].to_string())
     }
 
     fn selected_text_range(
@@ -794,7 +811,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.exposed_content() {
             return None;
         }
         let utf8_index = last_layout.index_for_x(line_point.x + self.scroll_left)?;
@@ -855,16 +872,15 @@ impl Element for TextElement {
             .update(cx, |input, cx| input.caret_shown(window, cx));
         let input = self.input.read(cx);
         let previous_scroll = input.scroll_left;
-        let content = input.content.clone();
-        let is_empty = content.is_empty();
+        let is_empty = input.content.is_empty();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();
 
-        let (display_text, text_color) = if content.is_empty() {
+        let (display_text, text_color) = if is_empty {
             (input.placeholder.clone(), self.placeholder_color)
         } else {
-            (content, style.color)
+            (input.exposed_content(), style.color)
         };
 
         let run = TextRun {
@@ -1024,7 +1040,7 @@ impl Render for TextInput {
             .id(("paneflow-text-input", cx.entity_id().as_u64()))
             .role(gpui::accesskit::Role::TextInput)
             .aria_label(self.accessible_name())
-            .aria_value(self.content.clone())
+            .aria_value(self.exposed_content())
             .aria_placeholder(self.placeholder.clone())
             .w_full()
             .key_context("TextInput")
@@ -1107,14 +1123,200 @@ mod tests {
         placeholder: &'static str,
         cx: &'a mut gpui::TestAppContext,
     ) -> (Entity<TextInput>, &'a mut gpui::VisualTestContext) {
+        painted(move |cx| TextInput::new(text, placeholder, cx), cx)
+    }
+
+    fn painted_masked_input<'a>(
+        text: &'static str,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (Entity<TextInput>, &'a mut gpui::VisualTestContext) {
+        painted(move |cx| TextInput::new(text, "", cx).masked(), cx)
+    }
+
+    fn painted(
+        build: impl FnOnce(&mut Context<TextInput>) -> TextInput + 'static,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<TextInput>, &mut gpui::VisualTestContext) {
         let (host, cx) = cx.add_window_view(move |_window, cx| Host {
-            input: cx.new(|cx| TextInput::new(text, placeholder, cx)),
+            input: cx.new(build),
         });
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
         });
         let input = host.read_with(cx, |host, _| host.input.clone());
         (input, cx)
+    }
+
+    fn type_and_redraw(input: &Entity<TextInput>, text: &str, cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                for ch in text.chars() {
+                    input.replace_text_in_range(None, ch.encode_utf8(&mut [0; 4]), window, cx);
+                }
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    fn accessible_value(input: &Entity<TextInput>, cx: &mut gpui::VisualTestContext) -> String {
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let element = input.render(window, cx).into_element();
+                let mut node = gpui::accesskit::Node::new(gpui::accesskit::Role::TextInput);
+                element.write_a11y_info(&mut node);
+                node.value().unwrap_or_default().to_owned()
+            })
+        })
+    }
+
+    fn clipboard_text(cx: &gpui::VisualTestContext) -> Option<String> {
+        cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn painted_text(input: &Entity<TextInput>, cx: &mut gpui::VisualTestContext) -> String {
+        input.read_with(cx, |input, _| {
+            input
+                .last_layout
+                .as_ref()
+                .expect("a painted line")
+                .text
+                .to_string()
+        })
+    }
+
+    fn whole_text_for_input_methods(
+        input: &Entity<TextInput>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<String> {
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                let whole = 0..input.offset_to_utf16(input.content.len());
+                input.text_for_range(whole, &mut None, window, cx)
+            })
+        })
+    }
+
+    #[gpui::test]
+    fn a_masked_input_draws_one_star_per_byte(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = painted_masked_input("", cx);
+        type_and_redraw(&input, "abc\u{20ac}", cx);
+
+        let (caret_x, line_end_x) = input.read_with(cx, |input, _| {
+            let layout = input.last_layout.as_ref().expect("a painted line");
+            (layout.x_for_index(input.cursor_offset()), layout.width)
+        });
+
+        assert_eq!(painted_text(&input, cx), "******");
+        assert_eq!(caret_x, line_end_x);
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "abc\u{20ac}");
+    }
+
+    #[gpui::test]
+    fn a_masked_input_reports_stars_to_accessibility(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = painted_masked_input("secret", cx);
+
+        assert_eq!(accessible_value(&input, cx), "******");
+    }
+
+    #[gpui::test]
+    fn a_masked_input_does_not_copy_or_cut(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = painted_masked_input("secret", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("before".to_string()));
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.select_all(&SelectAll, window, cx);
+                input.copy(&TextInputCopy, window, cx);
+                input.copy_selection(cx);
+                input.cut(&TextInputCut, window, cx);
+            })
+        });
+
+        assert_eq!(clipboard_text(cx).as_deref(), Some("before"));
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "secret");
+    }
+
+    #[gpui::test]
+    fn a_masked_input_answers_input_methods_with_stars(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = painted_masked_input("abc\u{20ac}", cx);
+        let (bounds, second_star) = input.read_with(cx, |input, _| {
+            let layout = input.last_layout.as_ref().expect("a painted line");
+            (
+                input.last_bounds.expect("painted bounds"),
+                layout.x_for_index(1),
+            )
+        });
+
+        let index = cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.character_index_for_point(
+                    point(
+                        bounds.left() + second_star + px(1.0),
+                        bounds.top() + px(2.0),
+                    ),
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        assert_eq!(
+            whole_text_for_input_methods(&input, cx).as_deref(),
+            Some("******")
+        );
+        assert_eq!(index, Some(1));
+    }
+
+    #[gpui::test]
+    fn a_click_between_the_stars_of_one_character_lands_on_its_start(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (input, cx) = painted_masked_input("abc\u{20ac}", cx);
+        let (bounds, inside_euro) = input.read_with(cx, |input, _| {
+            let layout = input.last_layout.as_ref().expect("a painted line");
+            (
+                input.last_bounds.expect("painted bounds"),
+                layout.x_for_index(4),
+            )
+        });
+
+        cx.simulate_click(
+            point(bounds.left() + inside_euro, bounds.top() + px(2.0)),
+            gpui::Modifiers::none(),
+        );
+        type_and_redraw(&input, "x", cx);
+
+        assert_eq!(
+            input.read_with(cx, |input, _| input.value()),
+            "abcx\u{20ac}"
+        );
+    }
+
+    #[gpui::test]
+    fn an_unmasked_input_is_unchanged(cx: &mut gpui::TestAppContext) {
+        let (input, cx) = painted_input("abc\u{20ac}", "", cx);
+        cx.write_to_clipboard(ClipboardItem::new_string("before".to_string()));
+
+        assert_eq!(painted_text(&input, cx), "abc\u{20ac}");
+        assert_eq!(accessible_value(&input, cx), "abc\u{20ac}");
+        assert_eq!(
+            whole_text_for_input_methods(&input, cx).as_deref(),
+            Some("abc\u{20ac}")
+        );
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.select_all(&SelectAll, window, cx);
+                input.copy(&TextInputCopy, window, cx);
+            })
+        });
+        assert_eq!(clipboard_text(cx).as_deref(), Some("abc\u{20ac}"));
+
+        cx.write_to_clipboard(ClipboardItem::new_string("before".to_string()));
+        cx.update(|window, cx| input.update(cx, |input, cx| input.cut(&TextInputCut, window, cx)));
+        assert_eq!(clipboard_text(cx).as_deref(), Some("abc\u{20ac}"));
+        assert_eq!(input.read_with(cx, |input, _| input.value()), "");
     }
 
     #[gpui::test]

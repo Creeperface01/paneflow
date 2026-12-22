@@ -221,7 +221,11 @@ impl ForkJira {
             .detach();
         let site_input = field(&settings.site, SITE_PLACEHOLDER, "Jira site", cx);
         let email_input = field(&settings.email, "name@company.com", "Jira email", cx);
-        let token_input = field("", "Paste the API token", "Jira API token", cx);
+        let token_input = cx.new(|cx| {
+            TextInput::new("", "Paste the API token", cx)
+                .with_accessible_name("Jira API token")
+                .masked()
+        });
         let jql_input = field(&settings.jql, DEFAULT_JQL, "Jira issue filter", cx);
         let first_message_input = field(
             &settings.first_message,
