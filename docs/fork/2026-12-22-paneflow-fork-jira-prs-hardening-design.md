@@ -27,7 +27,7 @@ environment token, Claude's first message, or the screen while the token is type
    default-ignorable code point, not a short list, and the first message is filtered again after
    the template is filled.
 5. **The token is masked while typed.** The Settings > Jira token field draws `*` for its content,
-   reports no content to accessibility or input-method queries, and refuses copy and cut.
+   reports only the stars to accessibility and input-method queries, and refuses copy and cut.
 
 ## Non-goals
 

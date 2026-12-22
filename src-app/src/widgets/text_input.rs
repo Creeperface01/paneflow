@@ -1038,7 +1038,11 @@ impl Render for TextInput {
 
         div()
             .id(("paneflow-text-input", cx.entity_id().as_u64()))
-            .role(gpui::accesskit::Role::TextInput)
+            .role(if self.masked {
+                gpui::accesskit::Role::PasswordInput
+            } else {
+                gpui::accesskit::Role::TextInput
+            })
             .aria_label(self.accessible_name())
             .aria_value(self.exposed_content())
             .aria_placeholder(self.placeholder.clone())
@@ -1170,6 +1174,17 @@ mod tests {
         })
     }
 
+    fn accessible_role(
+        input: &Entity<TextInput>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> Option<gpui::accesskit::Role> {
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.render(window, cx).into_element().a11y_role()
+            })
+        })
+    }
+
     fn clipboard_text(cx: &gpui::VisualTestContext) -> Option<String> {
         cx.read_from_clipboard().and_then(|item| item.text())
     }
@@ -1217,6 +1232,10 @@ mod tests {
         let (input, cx) = painted_masked_input("secret", cx);
 
         assert_eq!(accessible_value(&input, cx), "******");
+        assert_eq!(
+            accessible_role(&input, cx),
+            Some(gpui::accesskit::Role::PasswordInput)
+        );
     }
 
     #[gpui::test]
@@ -1300,6 +1319,10 @@ mod tests {
 
         assert_eq!(painted_text(&input, cx), "abc\u{20ac}");
         assert_eq!(accessible_value(&input, cx), "abc\u{20ac}");
+        assert_eq!(
+            accessible_role(&input, cx),
+            Some(gpui::accesskit::Role::TextInput)
+        );
         assert_eq!(
             whole_text_for_input_methods(&input, cx).as_deref(),
             Some("abc\u{20ac}")
