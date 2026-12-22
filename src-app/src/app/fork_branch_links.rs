@@ -741,31 +741,77 @@ fn gh_hosts_path(
 }
 
 fn read_gh_hosts_file(path: &Path) -> Option<String> {
-    let mut text = String::new();
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
     std::fs::File::open(path)
         .ok()?
         .take(GH_HOSTS_READ_CAP)
-        .read_to_string(&mut text)
+        .read_to_end(&mut bytes)
         .ok()?;
-    Some(text)
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-pub(crate) fn trust_gh_hosts_at_launch() {
-    let mut hosts = gh_hosts_path(
-        |name| std::env::var_os(name),
+fn space_var(space_env: &[(String, String)], name: &str) -> Option<OsString> {
+    let key = crate::space_env::platform_key(name);
+    space_env
+        .iter()
+        .find(|(defined, _)| *defined == key)
+        .map(|(_, value)| OsString::from(value))
+}
+
+fn gh_host_var(value: Option<OsString>) -> Option<String> {
+    let host = value?.into_string().ok()?;
+    gh_config_hosts(&format!("{host}:")).pop()
+}
+
+fn gh_hosts_of_envs(
+    process_var: &dyn Fn(&str) -> Option<OsString>,
+    space_envs: &[Vec<(String, String)>],
+    home: Option<PathBuf>,
+    windows: bool,
+    read: impl Fn(&Path) -> Option<String>,
+) -> Vec<String> {
+    let mut read_paths: Vec<PathBuf> = Vec::new();
+    let mut hosts: Vec<String> = Vec::new();
+    let overlays = std::iter::once(&[][..]).chain(space_envs.iter().map(Vec::as_slice));
+    for overlay in overlays {
+        let var = |name: &str| space_var(overlay, name).or_else(|| process_var(name));
+        let mut found = Vec::new();
+        if let Some(path) = gh_hosts_path(var, home.clone(), windows)
+            && !read_paths.contains(&path)
+        {
+            found.extend(
+                read(&path)
+                    .map(|text| gh_config_hosts(&text))
+                    .unwrap_or_default(),
+            );
+            read_paths.push(path);
+        }
+        found.extend(gh_host_var(var("GH_HOST")));
+        for host in found {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
+}
+
+pub(crate) fn trust_gh_hosts(config: &paneflow_config::schema::PaneFlowConfig) {
+    let space_envs: Vec<Vec<(String, String)>> = config
+        .spaces
+        .iter()
+        .map(|space| crate::space_env::subprocess_env(config, Some(&space.id)))
+        .collect();
+    trust_pr_hosts(gh_hosts_of_envs(
+        &|name: &str| std::env::var_os(name),
+        &space_envs,
         dirs::home_dir(),
         cfg!(windows),
-    )
-    .and_then(|path| read_gh_hosts_file(&path))
-    .map(|text| gh_config_hosts(&text))
-    .unwrap_or_default();
-    if let Some(host) = std::env::var("GH_HOST")
-        .ok()
-        .and_then(|host| gh_config_hosts(&format!("{host}:")).pop())
-    {
-        hosts.push(host);
-    }
-    trust_pr_hosts(hosts);
+        read_gh_hosts_file,
+    ));
 }
 
 #[cfg(test)]
@@ -1421,5 +1467,108 @@ mod tests {
             &["remote", "add", "upstream", "https://github.com/o/r.git"],
         );
         assert_eq!(push_owner(&root, "x"), None);
+    }
+
+    fn process_vars(
+        pairs: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<OsString> {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    fn space_env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn space_gh_hosts_are_trusted() {
+        let home_hosts = PathBuf::from("/h")
+            .join(".config")
+            .join("gh")
+            .join("hosts.yml");
+        let work_hosts = PathBuf::from("/work/gh").join("hosts.yml");
+        let files = HashMap::from([
+            (
+                home_hosts.clone(),
+                "github.com:\n    user: me\nghe.home.example:\n".to_string(),
+            ),
+            (
+                work_hosts.clone(),
+                "ghe.work.example:\n    user: me\nghe.home.example:\n".to_string(),
+            ),
+        ]);
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |path: &Path| {
+            reads.borrow_mut().push(path.to_path_buf());
+            files.get(path).cloned()
+        };
+
+        let process_only = gh_hosts_of_envs(
+            &process_vars(&[("GH_HOST", "ghe.home.example")]),
+            &[],
+            Some(PathBuf::from("/h")),
+            false,
+            read,
+        );
+        assert_eq!(process_only, ["github.com", "ghe.home.example"]);
+
+        reads.borrow_mut().clear();
+        let spaces = [
+            space_env_of(&[("GH_CONFIG_DIR", "/work/gh")]),
+            space_env_of(&[("GIT_AUTHOR_NAME", "Me")]),
+            space_env_of(&[("GH_HOST", "GHE.Space.example")]),
+        ];
+        let with_spaces = gh_hosts_of_envs(
+            &process_vars(&[("GH_HOST", "ghe.home.example")]),
+            &spaces,
+            Some(PathBuf::from("/h")),
+            false,
+            read,
+        );
+        assert_eq!(
+            with_spaces,
+            [
+                "github.com",
+                "ghe.home.example",
+                "ghe.work.example",
+                "ghe.space.example"
+            ]
+        );
+        assert_eq!(*reads.borrow(), [home_hosts, work_hosts]);
+    }
+
+    #[test]
+    fn a_non_file_hosts_path_counts_as_no_hosts() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("hosts.yml");
+        std::fs::create_dir(&dir).expect("hosts.yml directory");
+
+        assert_eq!(read_gh_hosts_file(&dir), None);
+        assert_eq!(read_gh_hosts_file(&tmp.path().join("missing.yml")), None);
+    }
+
+    #[test]
+    fn a_cut_inside_a_character_keeps_the_hosts_before_it() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("hosts.yml");
+        let head = "github.com:\nghe.corp.example:\n# ";
+        let cap = usize::try_from(GH_HOSTS_READ_CAP).expect("cap fits usize");
+        let mut text = head.to_string();
+        text.push_str(&"x".repeat(cap - 1 - head.len()));
+        text.push('\u{20ac}');
+        text.push_str("\nghe.after.example:\n");
+        std::fs::write(&path, &text).expect("write hosts.yml");
+
+        let read = read_gh_hosts_file(&path).expect("hosts read");
+
+        assert!(read.len() < text.len());
+        assert_eq!(gh_config_hosts(&read), ["github.com", "ghe.corp.example"]);
     }
 }

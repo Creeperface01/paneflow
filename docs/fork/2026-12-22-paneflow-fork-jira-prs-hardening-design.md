@@ -13,9 +13,9 @@ environment token, Claude's first message, or the screen while the token is type
 ## Goals
 
 1. **Pull request links only on trusted GitHub hosts.** `github.com` always, plus every host the
-   user's `gh` is logged into (the top-level keys of gh's `hosts.yml`) and `GH_HOST` when set.
-   Everything else is refused wherever a PR URL enters: Claude's `fork.link`, `gh` output, and
-   `links.json` on load.
+   user's `gh` is logged into (the top-level keys of gh's `hosts.yml`) and `GH_HOST` when set,
+   for PaneFlow's own environment and for each Space's `GH_CONFIG_DIR`. Everything else is
+   refused wherever a PR URL enters: Claude's `fork.link`, `gh` output, and `links.json` on load.
 2. **The environment token is bound to its site.** `PANEFLOW_JIRA_API_TOKEN` is used only when
    `PANEFLOW_JIRA_SITE`, captured at launch, names the same site as Settings > Jira. Otherwise it
    is ignored, the keychain token for the saved site is used as usual, and the settings section says

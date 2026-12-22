@@ -68,6 +68,7 @@ impl PaneFlowApp {
         let (pending_config, running_config_watcher) = Self::start_config_watcher(app_wake.clone());
 
         let cached_config = paneflow_config::loader::load_config();
+        crate::app::fork_branch_links::trust_gh_hosts(&cached_config);
         crate::config_snapshot::publish(&cached_config, cx);
         crate::terminal::element::apply_font_config(&cached_config);
         cx.set_global(crate::app::fork_resume::ForkResume::load(
